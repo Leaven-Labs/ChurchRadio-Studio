@@ -836,6 +836,63 @@ class Prelude(unittest.TestCase):
         self.assertEqual(prelude.end_point(3605.0, 3600.0), 3600.0)
         self.assertEqual(prelude.end_point(3599.5, 3600.0, pad=prelude.END_PAD_SEC), 3600.0)
 
+    def _fake_hearing(self, said, total):
+        """A _transcribe that hears said [(text, start, end) in s of the audio] in each piece."""
+        from types import SimpleNamespace as NS
+        import numpy as np
+        calls = []
+
+        def transcribe(piece, *a, **k):
+            # the piece's start is found from its first sample (the audio holds its own times)
+            a0 = round(float(piece[0]), 3)
+            calls.append(a0)
+            n = len(piece) / prelude.RATE
+            ws = [NS(word=t, start=s0 - a0, end=e0 - a0, probability=0.9)
+                  for t, s0, e0 in said if a0 <= s0 and e0 <= a0 + n]
+            return [NS(words=ws)]
+        audio = np.arange(int(total * prelude.RATE), dtype=np.float64) / prelude.RATE
+        return transcribe, audio, calls
+
+    def test_end_heard_backwards_stops_early_same_cut(self):
+        said = [(" Go", 470.0, 470.3), (" now", 470.3, 470.6), (" in", 470.6, 470.8),
+                (" peace.", 470.8, 471.5), (" Thanks", 472.5, 472.9), (" be", 472.9, 473.1),
+                (" to", 473.1, 473.3), (" God.", 473.3, 473.9)]
+        transcribe, audio, calls = self._fake_hearing(said, 600.0)
+        starts = prelude._piece_starts(len(audio))
+        with mock.patch.object(prelude, "_transcribe", side_effect=transcribe):
+            everything = prelude._hear_in_pieces(audio, 3000.0)
+            self.assertEqual(len(calls), len(starts))
+            del calls[:]
+            lines = []
+            with mock.patch.object(prelude, "_read_audio", return_value=audio):
+                found, end, note = prelude.find_end("x.mkv", 3600.0, log=lines.append)
+        self.assertLess(len(calls), len(starts))          # the earlier pieces were not heard
+        self.assertEqual(calls, sorted(calls, reverse=True))
+        self.assertTrue(any("the rest is not needed" in l for l in lines), lines)
+        full_end = prelude.choose_end(prelude.phrase_matches(everything, prelude.END_PHRASE), everything,
+                                      answer=prelude.phrase_matches(everything, prelude.END_ANSWER_PHRASE))[0]
+        self.assertAlmostEqual(end, full_end)
+        self.assertAlmostEqual(end, 3473.9 + prelude.END_ANSWER_PAD)
+
+    def test_end_heard_backwards_no_dismissal_hears_all(self):
+        said = [(" Thanks", 200.0, 200.4), (" be", 200.4, 200.6), (" to", 200.6, 200.8), (" God.", 200.8, 201.3)]
+        transcribe, audio, calls = self._fake_hearing(said, 600.0)
+        with mock.patch.object(prelude, "_transcribe", side_effect=transcribe), \
+                mock.patch.object(prelude, "_read_audio", return_value=audio):
+            found, end, note = prelude.find_end("x.mkv", 3600.0)
+        self.assertEqual(len(calls), len(prelude._piece_starts(len(audio))))
+        self.assertIn("old rule", note)
+
+    def test_pieces_joined_as_before(self):
+        # a word in the overlap is kept once, from the later piece
+        self.assertEqual(prelude._piece_starts(0), [])
+        self.assertEqual(prelude._piece_starts(int(30 * prelude.RATE)), [0.0])
+        self.assertEqual(prelude._piece_starts(int(60 * prelude.RATE)), [0.0, 25.0, 50.0])
+        heard = {0.0: (False, [("a", 1.0, 1.5, 0.9), ("b", 26.0, 26.5, 0.9)]),
+                 25.0: (True, [("b", 1.0, 1.5, 0.9), ("c", 10.0, 10.5, 0.9)])}
+        self.assertEqual([w[0] for w in prelude._join_pieces(heard, 100.0)], ["a", "b", "c"])
+        self.assertEqual(prelude._join_pieces(heard, 100.0)[1][1], 126.0)
+
     def test_no_end_phrase(self):
         self.assertEqual(prelude.find_end("x.mkv", 3600.0, phrase=""), (None, 3600.0, ""))
 

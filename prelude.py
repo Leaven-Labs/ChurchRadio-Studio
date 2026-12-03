@@ -531,31 +531,61 @@ def count_words(src, duration, models_folder="", log=None):
     return n
 
 
-def _hear_in_pieces(audio, offset, models_folder="", log=None):
-    """Words (text, start, end, sure) of audio, heard in short overlapping pieces.
+def _piece_starts(n):
+    """Where each END_PIECE_SEC piece of n samples starts (s); the pieces overlap END_OVERLAP_SEC."""
+    starts, step, a = [], END_PIECE_SEC - END_OVERLAP_SEC, 0.0
+    while a * RATE < n:
+        starts.append(a)
+        if (a + END_PIECE_SEC) * RATE >= n:
+            break
+        a += step
+    return starts
+
+
+def _join_pieces(heard, offset):
+    """Words (text, start, end, sure) from the pieces heard, as {piece start: (last, words)}.
 
     Each word is kept from the piece where it is not in the overlap at the end
     (the next piece hears it with more context).
     """
-    words, step, n = [], END_PIECE_SEC - END_OVERLAP_SEC, len(audio)
-    a = 0.0
-    while a * RATE < n:
+    words, step = [], END_PIECE_SEC - END_OVERLAP_SEC
+    for a in sorted(heard):
+        last, piece = heard[a]
+        for text, start, end, sure in piece:
+            if words and a + start < words[-1][1] - offset + 0.05:
+                continue  # already kept from the piece before
+            if not last and start >= step:
+                continue  # the next piece keeps it
+            words.append((text, offset + a + start, offset + a + end, sure))
+    return words
+
+
+def _hear_in_pieces(audio, offset, models_folder="", log=None, enough=None):
+    """Words (text, start, end, sure) of audio, heard in short overlapping pieces.
+
+    The pieces are heard from the end backwards. enough(words, heard_from): after each piece,
+    with the words heard so far and the time (s) the first of them was heard from; True stops
+    the search (the earlier pieces are not heard). Without it every piece is heard. The words
+    of the pieces heard are the same as if all were heard, except near heard_from.
+    """
+    starts = _piece_starts(len(audio))
+    heard = {}
+    for i in reversed(range(len(starts))):
+        a = starts[i]
         piece = audio[int(a * RATE):int((a + END_PIECE_SEC) * RATE)]
-        last = (a + END_PIECE_SEC) * RATE >= n
         segs = _transcribe(piece, models_folder, END_MODEL_NAME, log=log,
                            no_speech_threshold=None, beam_size=5)
+        got = []
         for s in segs:
             check_stop()
-            for w in s.words or []:
-                if words and a + w.start < words[-1][1] - offset + 0.05:
-                    continue  # already kept from the piece before
-                if not last and w.start >= step:
-                    continue  # the next piece keeps it
-                words.append((w.word, offset + a + w.start, offset + a + w.end, w.probability))
-        if last:
+            got.extend((w.word, w.start, w.end, w.probability) for w in s.words or [])
+        heard[a] = (i == len(starts) - 1, got)
+        if enough and i > 0 and enough(_join_pieces(heard, offset), offset + a):
+            if log:
+                log(f"Heard {len(heard)} of {len(starts)} pieces of {END_PIECE_SEC:g} s "
+                    f"(from {_fmt(offset + a)}); the rest is not needed.")
             break
-        a += step
-    return words
+    return _join_pieces(heard, offset)
 
 
 def find_end(src, total, phrase=END_PHRASE, after=0.0, search_minutes=END_SEARCH_MINUTES, models_folder="",
@@ -579,12 +609,23 @@ def find_end(src, total, phrase=END_PHRASE, after=0.0, search_minutes=END_SEARCH
         return None, total, ""
     # Quiet parts are not skipped (no_speech_threshold=None): the answer is quiet and short.
     # No hotwords: with them the recogniser "hears" the phrases in the music after the service.
+    # Heard from the end backwards: once "Go now in peace" is heard (the last one is the one
+    # used) with all that follows it, the earlier pieces would change nothing. A match is
+    # trusted only END_OVERLAP_SEC past where the hearing began (a word cut there is heard whole).
+    heard_from = [offset]
+
+    def enough(words, start):
+        if any(m[0] >= start + END_OVERLAP_SEC for m in phrase_matches(words, phrase)):
+            heard_from[0] = start
+            return True
+        return False
+
     words = _hear_in_pieces(_read_audio(src, offset, total - offset, louder=True), offset,
-                            models_folder, log=log)
+                            models_folder, log=log, enough=enough)
     if words_file:
         try:
             with open(words_file, "w", encoding="utf-8") as f:
-                f.write(f"Words heard from {_fmt(offset)} to the end ({_fmt(total)}):\n")
+                f.write(f"Words heard from {_fmt(heard_from[0])} to the end ({_fmt(total)}):\n")
                 f.writelines(f"{_fmt(w[1])}  {w[0].strip()}  (sure {w[3]:.0%})\n" for w in words)
         except OSError:
             pass

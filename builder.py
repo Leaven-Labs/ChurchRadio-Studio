@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 import audio
 import catalog
@@ -352,6 +353,12 @@ def remembered_text(found):
     return f"Cuts from last time ({how}, {day})"
 
 
+def took(began):
+    """How long since began (time.monotonic()), as "42 s" or "2 min 5 s"."""
+    s = round(time.monotonic() - began)
+    return f"{s // 60} min {s % 60} s" if s >= 60 else f"{s} s"
+
+
 def find_service_start(service, cfg, mode, log=print):
     """Seconds to skip at the start of the service (the organ prelude)."""
     phrase = cfg.get("start_phrase", "Good morning").strip()
@@ -359,10 +366,12 @@ def find_service_start(service, cfg, mode, log=print):
         log("Service start: nothing cut at the start.")
         return 0.0
     log(f'Searching for "{phrase}" in the first {prelude.SEARCH_MINUTES} min (takes about 30 s) ...')
+    began = time.monotonic()
     found, start, note = prelude.find_start(
         service, phrase, mode, models_folder=cfg.get("models_folder", ""), log=log,
         min_sure=cfg.get("start_min_sure", prelude.START_MIN_SURE),
         skip_sec=cfg.get("start_skip_minutes", prelude.START_SKIP_SEC / 60) * 60)
+    log(f"Start search took {took(began)}.")
     if found is None:
         log(f'"{phrase}" not found. Nothing cut at the start.')
         return 0.0
@@ -385,6 +394,7 @@ def find_service_end(service, cfg, start, log=print):
     minutes = cfg.get("end_search_minutes", prelude.END_SEARCH_MINUTES)
     log(f'Searching for "{phrase}" in the last {minutes} min (takes 1 to 3 min) ...')
     words_file = os.path.join(data_dir(), "end_words.txt")
+    began = time.monotonic()
     found, end, note = prelude.find_end(service, total, phrase, after=start, search_minutes=minutes,
                                         models_folder=cfg.get("models_folder", ""), words_file=words_file,
                                         end_after=cfg.get("end_after_seconds", prelude.END_AFTER_SEC),
@@ -395,6 +405,7 @@ def find_service_end(service, cfg, start, log=print):
                                         answer_window=cfg.get("end_answer_window", prelude.END_ANSWER_WINDOW),
                                         answer_pad=cfg.get("end_answer_pad", prelude.END_ANSWER_PAD),
                                         log=log)
+    log(f"End search took {took(began)}.")
     if found is None:
         why = note or f'"{phrase}" and "{prelude.END_PHRASE_FALLBACK}" not found'
         log(f"{why}. Nothing cut at the end. The words heard are in {words_file}")

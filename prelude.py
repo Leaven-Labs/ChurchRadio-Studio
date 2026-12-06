@@ -573,8 +573,12 @@ def _hear_in_pieces(audio, offset, models_folder="", log=None, enough=None):
     for i in reversed(range(len(starts))):
         a = starts[i]
         piece = audio[int(a * RATE):int((a + END_PIECE_SEC) * RATE)]
+        # temperature 0 only: no re-try at higher temperatures when a piece looks unsure (music).
+        # On a test (December 2026) it heard the same words, 22 % faster. Batching the pieces
+        # (BatchedInferencePipeline) was 2.2x faster but heard fewer quiet words (87 % against
+        # 92 %): the congregation's quiet answer decides the cut, so it is not used.
         segs = _transcribe(piece, models_folder, END_MODEL_NAME, log=log,
-                           no_speech_threshold=None, beam_size=5)
+                           no_speech_threshold=None, beam_size=5, temperature=0.0)
         got = []
         for s in segs:
             check_stop()

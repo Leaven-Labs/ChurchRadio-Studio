@@ -122,6 +122,15 @@ item. Remove it from this file once it is built.
        picture has focus), ← / → move it 1 s (Shift: `NUDGE_FAR` 5 s). S / E (`MainWindow.here_keys`,
        QShortcuts like the space bar; a QLineEdit takes the letters first) and the buttons **Start
        cut here** / **End cut here** (`here_btns`) put a cut at the play marker (`cut_here`).
+- **Speed of the end search (December 2026).** The end is heard from the end backwards and stops once
+  "Go now in peace" and all after it are heard (`prelude._hear_in_pieces(enough=...)`, PR 28); the log
+  times both searches. Each piece is decoded at temperature 0 only (no re-try at higher temperatures).
+  Measured on a made-up 10 min test (LibriSpeech read speech over organ-like sound, every 4th clip
+  -21 dB, `small.en` int8, 3 threads): as before 109 s, 92 % of quiet words; temperature 0 only 85 s,
+  the same words; `BatchedInferencePipeline` (pieces laid end to end, `clip_timestamps`) 42 s but 72 %
+  of quiet words, 50 s and 87 % with `without_timestamps=False`. The maintainer chose temperature 0
+  only: the quiet answer decides the cut. Do not batch unasked. Not yet tried on a real recording.
+  A GPU (CUDA) would need about 1 GB of NVIDIA libraries; faster-whisper has none for the Mac.
 - **2.0.0: a port to Rust with Tauri (a web interface) is held for then.** Do not start it unasked.
   The cut rules in `prelude.py` are tuned to faster-whisper's word times and sureness; another
   Whisper engine (whisper.cpp) will need them tuned again against real recordings.

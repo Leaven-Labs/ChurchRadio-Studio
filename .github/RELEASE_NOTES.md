@@ -10,10 +10,9 @@ The first start downloads the speech-recognition models once (about 620 MB); aft
 
 Already installed? Install the new version over the old one: it keeps your settings, songs, history and the speech models.
 
-## What's new in 1.6.1
+## What's new in 1.6.2
 
-- **Finding the end of the service is faster.** The app used to listen to the whole of the last 10 minutes of the recording, in 30-second pieces, to find "Go now in peace" and the congregation's answer. It now listens from the end of the recording backwards and stops as soon as it has heard them, so the organ music after the service is often all it hears. It also no longer listens to an unclear piece several times over. The cut it finds is the same as before. How much time this saves depends on your recording and your computer: in our test, hearing the same 10 minutes took 85 seconds instead of 109, and stopping early saves more.
-- **How long the search took, in the log.** The log now says how long the app listened for the start and for the end of the service, and how many pieces of the end it needed.
-- Small updates to the parts the app is built with (the window toolkit and the speech recogniser), and the church year (Easter, Advent, the song seasons) now comes from the same code ChurchRadio Manager uses. Nothing changes in how the app picks songs.
+- **Finding the start of the service is faster.** After the opening words ("Good morning"), the app used to listen five more minutes in case a clearer "Good morning" followed (chatter during the prelude is sometimes heard as one). Now it stops as soon as it has heard one it is sure of, because a later one would not change the cut. If the first one is unsure, it listens on as before. The cut it finds is the same as before.
+- **The words heard at the start are saved.** Each broadcast now saves `start_words.txt` in your settings folder, next to `end_words.txt`: every word the app heard at the start of the recording, with its time and how sure it was. The log also says how far into the recording it listened. If the start search is slow or the cut is wrong, include `start_words.txt` when you ask for help: it shows what the app heard during the prelude.
 
 See the [README](https://github.com/Leaven-Labs/ChurchRadio-Studio#readme) for how to use it. `SHA256SUMS.txt` holds the checksums of the three downloads.

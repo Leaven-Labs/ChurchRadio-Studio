@@ -370,10 +370,12 @@ def find_service_start(service, cfg, mode, log=print):
     found, start, note = prelude.find_start(
         service, phrase, mode, models_folder=cfg.get("models_folder", ""), log=log,
         min_sure=cfg.get("start_min_sure", prelude.START_MIN_SURE),
-        skip_sec=cfg.get("start_skip_minutes", prelude.START_SKIP_SEC / 60) * 60)
+        skip_sec=cfg.get("start_skip_minutes", prelude.START_SKIP_SEC / 60) * 60,
+        words_file=os.path.join(data_dir(), "start_words.txt"))
     log(f"Start search took {took(began)}.")
     if found is None:
-        log(f'"{phrase}" not found. Nothing cut at the start.')
+        log(f'"{phrase}" not found. Nothing cut at the start. The words heard are in '
+            f'{os.path.join(data_dir(), "start_words.txt")}')
         return 0.0
     log(f'Found "{phrase}" at {audio.fmt(found)}. {note} Cutting everything before {audio.fmt(start)}.')
     return start

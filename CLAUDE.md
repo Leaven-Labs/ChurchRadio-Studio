@@ -135,6 +135,14 @@ item. Remove it from this file once it is built.
   of quiet words, 50 s and 87 % with `without_timestamps=False`. The maintainer chose temperature 0
   only: the quiet answer decides the cut. Do not batch unasked. Not yet tried on a real recording.
   A GPU (CUDA) would need about 1 GB of NVIDIA libraries; faster-whisper has none for the Mac.
+- **Speed of the start search (December 2026).** On the maintainer's first 1.6.1 build the end search
+  took under 5 s and the start search over 2.5 min. `prelude.analyse` now stops listening as soon as a
+  "Good morning" that `choose_hit` may use is sure enough (`_decided`, checked after each segment,
+  before the next part is decoded): `choose_hit` takes the first such hit, so the 5 min heard after it
+  (`start_skip_minutes`) changed only the log. The words heard go to `start_words.txt` (as
+  `end_words.txt`) and the log says how far it listened. Temperature 0 made no difference to the start
+  on the made-up test (22 s for 20 min of organ-like sound and speech), so it is not used there; the
+  real prelude is slower to hear, and `start_words.txt` should show why.
 - **2.0.0: a port to Rust with Tauri (a web interface) is held for then.** Do not start it unasked.
   The cut rules in `prelude.py` are tuned to faster-whisper's word times and sureness; another
   Whisper engine (whisper.cpp) will need them tuned again against real recordings.

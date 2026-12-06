@@ -398,12 +398,15 @@ def _get_model(models_folder="", name=MODEL_NAME, log=None):
 
 
 def find_start(src, phrase="Good morning", mode="Auto", search_minutes=SEARCH_MINUTES, models_folder="", log=None,
-               min_sure=START_MIN_SURE, skip_sec=START_SKIP_SEC):
-    """(gm_sec or None, start_sec, note). start_sec is where the kept audio begins."""
+               min_sure=START_MIN_SURE, skip_sec=START_SKIP_SEC, words_file=None):
+    """(gm_sec or None, start_sec, note). start_sec is where the kept audio begins.
+
+    words_file: if given, the words heard are written there (to check a wrong or slow search).
+    """
     if mode == "Keep start":
         return None, 0.0, "Keep start: nothing cut at the start."
     gm, audio, words = analyse(src, phrase, search_minutes, models_folder, log=log,
-                               min_sure=min_sure, skip_sec=skip_sec)
+                               min_sure=min_sure, skip_sec=skip_sec, words_file=words_file)
     if gm is None:
         return None, 0.0, ""
     if mode == "Organ start":
@@ -461,7 +464,7 @@ def _hits(heard, phrase):
 
 
 def analyse(src, phrase, search_minutes=SEARCH_MINUTES, models_folder="", log=None,
-            min_sure=START_MIN_SURE, skip_sec=START_SKIP_SEC):
+            min_sure=START_MIN_SURE, skip_sec=START_SKIP_SEC, words_file=None):
     """(phrase time or None, audio, words heard before it as (text, start, prob))."""
     audio = _read_audio(src, 0.0, search_minutes * 60)
     segs = _transcribe(audio, models_folder, log=log)
@@ -478,22 +481,47 @@ def analyse(src, phrase, search_minutes=SEARCH_MINUTES, models_folder="", log=No
                 if state["gm"] is not None and w.start > state["gm"] + listen:
                     return
                 yield w.word, w.start
+            if state["gm"] is not None and _decided(_hits(heard, phrase), min_sure, skip_sec):
+                return  # checked before the next part of the recording is heard
 
     # Find the first "Good morning", then keep listening a while: a surer one soon after it
-    # is the pastor's, and the first was chatter (see choose_hit). Every hit is logged.
+    # is the pastor's, and the first was chatter (see choose_hit). Listening stops as soon as
+    # one is sure enough: choose_hit takes the first of those, so later ones change nothing.
     stream = words()
     first = match_phrase(stream, phrase)
     state["gm"] = first
+    if first is not None:
+        for _ in stream:
+            pass
+    upto = heard[-1][3] if first is not None and heard else len(audio) / RATE
+    _write_words(words_file, heard, upto)
+    if log:
+        log(f"Listened to the first {_fmt(upto)} of the recording.")
     if first is None:
         return None, audio, [w[:3] for w in heard]
-    for _ in stream:
-        pass
     hits = _hits(heard, phrase)
     chosen = choose_hit(hits, min_sure, skip_sec)
     gm = chosen[0] if chosen else first
     if log:
         _log_hits(heard, phrase, hits, chosen, min_sure, log)
     return gm, audio, [w[:3] for w in heard if w[1] < gm]
+
+
+def _decided(hits, min_sure=START_MIN_SURE, skip_sec=START_SKIP_SEC):
+    """True if choose_hit's answer cannot change with more hits: one it may use is sure enough."""
+    return any(h[2] >= min_sure for h in hits if h[0] <= hits[0][0] + skip_sec)
+
+
+def _write_words(words_file, heard, upto):
+    """Write the words heard at the start (text, start, sure, end), up to upto (s), to words_file."""
+    if not words_file:
+        return
+    try:
+        with open(words_file, "w", encoding="utf-8") as f:
+            f.write(f"Words heard from 0:00 to {_fmt(upto)}:\n")
+            f.writelines(f"{_fmt(w[1])}  {w[0].strip()}  (sure {w[2]:.0%})\n" for w in heard)
+    except OSError:
+        pass
 
 
 def _log_hits(heard, phrase, hits, chosen, min_sure, log):

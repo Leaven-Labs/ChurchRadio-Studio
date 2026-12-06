@@ -342,9 +342,11 @@ and cuts just before them.
 
 - Chatter near the microphone during the prelude is sometimes heard as "Good morning", but less
   surely than the pastor: an unsure match is skipped when a surer one follows within 5 minutes.
+  Once a sure match is heard, the app stops listening.
 - In **Auto**, a choir piece that follows a short pause before the opening words is kept; only the
   organ before the pause is cut.
 - If the words aren't heard, nothing is cut.
+- The words heard are saved to `start_words.txt`.
 
 **End.** The app searches the last 10 minutes, with a more exact model, for the pastor's last words
 (default *"Go now in peace"*) and the answer (default *"Thanks be to God"*). It cuts just after the
@@ -556,7 +558,7 @@ a drive not plugged in), its songs stay in the list with your edits.
 
 ## Where your files are
 
-**Your settings folder** holds your settings, song list, history, `end_words.txt`, your `hymns.csv`,
+**Your settings folder** holds your settings, song list, history, `start_words.txt` and `end_words.txt`, your `hymns.csv`,
 the songs' measured loudness (`loudness.json`), the cuts of recent recordings (`cuts.json`) and the logs of scheduled runs (`logs`).
 
 | What | Windows | Mac | Linux |
@@ -598,8 +600,8 @@ Linux).
 
 **The cut at the start or end is wrong.** [Move it](#if-a-cut-is-wrong) for this week. If it happens
 often, check that your **Service words** (Settings) match what is actually said, and the **Start**
-mode. The log lists every phrase heard, with its time and how sure it was. Send `end_words.txt` from
-your settings folder if you ask for help.
+mode. The log lists every phrase heard, with its time and how sure it was. Send `start_words.txt` or
+`end_words.txt` from your settings folder if you ask for help.
 
 **The MP3 is too long.** The intro and service alone are longer than the broadcast, so no songs were
 added. Trim it by hand, or raise the broadcast length.

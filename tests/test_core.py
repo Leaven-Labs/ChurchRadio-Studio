@@ -643,6 +643,53 @@ class Prelude(unittest.TestCase):
                                      (" Good", 322.0, 0.6), (" morning", 322.4, 0.6)])
         self.assertEqual(gm, 322.0)
 
+    def _analyse_parts(self, parts, **kw):
+        """analyse with each list of words in parts as one segment; also how many were heard."""
+        W = lambda t, a, p: types.SimpleNamespace(word=t, start=a, end=a + 0.4, probability=p)
+        pulled = []
+
+        def segs():
+            for words in parts:
+                pulled.append(words)
+                yield types.SimpleNamespace(words=[W(*w) for w in words])
+        model = mock.Mock()
+        model.transcribe.return_value = (segs(), None)
+        lines = []
+        with mock.patch.object(prelude, "_read_audio", return_value=prelude.np.zeros(1800 * prelude.RATE)), \
+                mock.patch.object(prelude, "_get_model", return_value=model):
+            gm = prelude.analyse("x.mkv", "Good morning", log=lines.append, **kw)[0]
+        return gm, len(pulled), lines
+
+    def test_analyse_stops_once_a_sure_hit_is_heard(self):
+        # the first "Good morning" is sure: what follows cannot change the cut, so it is not heard
+        parts = [[(" Organ", 10.0, 0.3)], [(" Good", 309.0, 0.9), (" morning", 309.4, 0.9)],
+                 [(" Welcome", 320.0, 0.9)], [(" Good", 330.0, 0.95), (" morning", 330.4, 0.95)]]
+        gm, pulled, lines = self._analyse_parts(parts)
+        self.assertEqual((gm, pulled), (309.0, 2))
+        self.assertIn("Listened to the first 5:10 of the recording.", lines)  # to the end of "morning"
+
+    def test_analyse_unsure_hit_listens_on_until_a_sure_one(self):
+        parts = [[(" Good", 309.0, 0.5), (" morning", 309.4, 0.5)], [(" Welcome", 312.0, 0.9)],
+                 [(" Good", 322.0, 0.95), (" morning", 322.4, 0.95)], [(" Later", 400.0, 0.9)]]
+        gm, pulled, _ = self._analyse_parts(parts)
+        self.assertEqual((gm, pulled), (322.0, 3))
+        # none sure: it listens the whole skip window, as before, and takes the surest
+        parts = [[(" Good", 309.0, 0.4), (" morning", 309.4, 0.4)], [(" Good", 322.0, 0.6), (" morning", 322.4, 0.6)],
+                 [(" More", 500.0, 0.9)], [(" Past", 700.0, 0.9)], [(" Never", 900.0, 0.9)]]
+        gm, pulled, _ = self._analyse_parts(parts)
+        self.assertEqual((gm, pulled), (322.0, 4))
+
+    def test_analyse_writes_the_words_heard(self):
+        with tempfile.TemporaryDirectory() as d:
+            wf = os.path.join(d, "start_words.txt")
+            gm, _, lines = self._analyse_parts([[(" Hello", 10.0, 0.42)]], words_file=wf)
+            with open(wf, encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIsNone(gm)
+        self.assertIn("Words heard from 0:00 to 30:00:", text)   # not found: all of it was heard
+        self.assertIn("0:10  Hello  (sure 42%)", text)
+        self.assertIn("Listened to the first 30:00 of the recording.", lines)
+
     def test_analyse_not_found(self):
         gm, before, hits, _ = self._analyse([(" Hello", 10.0, 0.9)])
         self.assertIsNone(gm)

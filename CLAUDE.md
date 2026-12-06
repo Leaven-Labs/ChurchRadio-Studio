@@ -126,6 +126,9 @@ item. Remove it from this file once it is built.
   dependency updates). `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To
   release: merge, then run the Release workflow (or push `v1.6.1`). The usability and feature lists
   further down are held for a later release (the maintainer, December 2026).
+- **1.6.2: the faster start search and `start_words.txt` (below), nothing else.**
+  `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To release: merge, then run
+  the Release workflow (or push `v1.6.2`).
 - **Speed of the end search (December 2026).** The end is heard from the end backwards and stops once
   "Go now in peace" and all after it are heard (`prelude._hear_in_pieces(enough=...)`, PR 28); the log
   times both searches. Each piece is decoded at temperature 0 only (no re-try at higher temperatures).

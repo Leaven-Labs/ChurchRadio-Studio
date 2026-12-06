@@ -843,6 +843,7 @@ class Prelude(unittest.TestCase):
         calls = []
 
         def transcribe(piece, *a, **k):
+            self._opts.append(k)
             # the piece's start is found from its first sample (the audio holds its own times)
             a0 = round(float(piece[0]), 3)
             calls.append(a0)
@@ -857,6 +858,7 @@ class Prelude(unittest.TestCase):
         said = [(" Go", 470.0, 470.3), (" now", 470.3, 470.6), (" in", 470.6, 470.8),
                 (" peace.", 470.8, 471.5), (" Thanks", 472.5, 472.9), (" be", 472.9, 473.1),
                 (" to", 473.1, 473.3), (" God.", 473.3, 473.9)]
+        self._opts = seen_opts = []
         transcribe, audio, calls = self._fake_hearing(said, 600.0)
         starts = prelude._piece_starts(len(audio))
         with mock.patch.object(prelude, "_transcribe", side_effect=transcribe):
@@ -867,6 +869,7 @@ class Prelude(unittest.TestCase):
             with mock.patch.object(prelude, "_read_audio", return_value=audio):
                 found, end, note = prelude.find_end("x.mkv", 3600.0, log=lines.append)
         self.assertLess(len(calls), len(starts))          # the earlier pieces were not heard
+        self.assertEqual(seen_opts[0].get("temperature"), 0.0)  # no re-try at higher temperatures
         self.assertEqual(calls, sorted(calls, reverse=True))
         self.assertTrue(any("the rest is not needed" in l for l in lines), lines)
         full_end = prelude.choose_end(prelude.phrase_matches(everything, prelude.END_PHRASE), everything,
@@ -876,6 +879,7 @@ class Prelude(unittest.TestCase):
 
     def test_end_heard_backwards_no_dismissal_hears_all(self):
         said = [(" Thanks", 200.0, 200.4), (" be", 200.4, 200.6), (" to", 200.6, 200.8), (" God.", 200.8, 201.3)]
+        self._opts = []
         transcribe, audio, calls = self._fake_hearing(said, 600.0)
         with mock.patch.object(prelude, "_transcribe", side_effect=transcribe), \
                 mock.patch.object(prelude, "_read_audio", return_value=audio):

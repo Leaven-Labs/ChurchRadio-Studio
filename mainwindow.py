@@ -20,6 +20,7 @@ import catalog
 import churchyear
 import servicecal
 import cli
+import gpu
 import paths
 import player
 import prelude
@@ -35,6 +36,7 @@ LINE_SECONDS = 60  # Play under the picture: the recording is played in pieces o
 NUDGES = (-5, -1, 1, 5)  # the small buttons that move a cut, in seconds
 ZOOM_STEP = 0.5  # the zoom buttons: half (or twice) as many seconds across the picture
 UPDATE_CHECK_MS = 1500  # the app looks for a new version this long after its window opens
+GPU_CHECK_MS = 2500     # ... and for an NVIDIA card (the speed-up pack) this long after
 CREDIT = "Created by Aaron Steger. Published by Leaven Labs."
 PAGES = (("broadcast", "Broadcast"), ("songs", "Songs"), ("history", "History"), ("settings", "Settings"))
 # What the window says it is doing, from the lines the build writes to the log: the words that
@@ -359,6 +361,74 @@ class UpdateBanner(QFrame):
         QDesktopServices.openUrl(QUrl((self.update_info or {}).get("page") or updates.RELEASES_PAGE))
 
 
+class GpuBanner(QFrame):
+    """The card that offers the NVIDIA speed-up pack (gpu.py) once per version of the app, when an
+    NVIDIA card is here and the pack is not. on_get: Download was clicked; on_cancel: stop it;
+    on_answer(value): remember the answer in gpu_offer (the version, or "never")."""
+
+    def __init__(self, on_get, on_cancel, on_answer):
+        super().__init__()
+        self.setObjectName("card")
+        col = QVBoxLayout(self)
+        col.setContentsMargins(20, 12, 20, 12)
+        col.setSpacing(8)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        self.head, self.sub = ui.label("", "big"), ui.label("", "sub", wrap=True)
+        texts.addWidget(self.head)
+        texts.addWidget(self.sub)
+        row.addLayout(texts, 1)
+        self.get_btn = QPushButton(f"Download ({gpu.DOWNLOAD_MB} MB)")
+        self.later_btn, self.never_btn = QPushButton("Not now"), QPushButton("Don't ask again")
+        self.cancel_btn, self.close_btn = QPushButton("Cancel"), QPushButton("Close")
+        ui.primary(self.get_btn)
+        self.get_btn.clicked.connect(on_get)
+        self.cancel_btn.clicked.connect(on_cancel)
+        self.later_btn.clicked.connect(lambda: (on_answer(paths.version()), self.hide()))
+        self.never_btn.clicked.connect(lambda: (on_answer("never"), self.hide()))
+        self.close_btn.clicked.connect(self.hide)
+        self.buttons = (self.get_btn, self.cancel_btn, self.later_btn, self.never_btn, self.close_btn)
+        for b in self.buttons:
+            row.addWidget(b, 0, Qt.AlignTop)
+        col.addLayout(row)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        col.addWidget(self.bar)
+        self.hide()
+
+    def lay_out(self, head, sub, buttons, bar=False):
+        self.head.setText(head)
+        self.sub.setText(sub)
+        self.sub.setVisible(bool(sub))
+        for b in self.buttons:
+            b.setVisible(b in buttons)
+            b.setEnabled(True)
+        self.bar.setVisible(bar)
+        self.show()
+
+    def offer(self):
+        self.lay_out("Make listening faster with your NVIDIA card",
+                     "This computer has an NVIDIA graphics card. With NVIDIA's free cuBLAS library "
+                     f"({gpu.DOWNLOAD_MB} MB to download, {gpu.DISK_MB} MB on disk) the app finds the start "
+                     "and end of the service about 2 to 5 times faster. It is downloaded once and kept "
+                     "through updates. If the card ever fails, the app listens on the processor as before.",
+                     (self.get_btn, self.later_btn, self.never_btn))
+
+    def downloading(self, got=0, total=0):
+        if not self.bar.isVisible():
+            self.lay_out("Downloading NVIDIA's cuBLAS ...", "", (self.cancel_btn,), bar=True)
+        self.bar.setRange(0, 1000 if total else 0)
+        self.bar.setValue(int(got / total * 1000) if total else 0)
+        self.sub.setVisible(bool(total))
+        self.sub.setText(f"{got / 1e6:.0f} of {total / 1e6:.0f} MB" if total else "")
+
+    def say(self, head, sub="", again=False):
+        """How it went. again: show Download (it failed and can be tried again)."""
+        self.lay_out(head, sub, ((self.get_btn,) if again else ()) + (self.close_btn,))
+
+
 class HistoryPage(QWidget):
     """The broadcasts made so far (history.json), the newest first: play one, or open its folder."""
     COLUMNS = (("Service date", 170), ("Season", 120), ("Broadcast", 280), ("Songs", 300))
@@ -463,6 +533,7 @@ class MainWindow(QWidget):
         self.stopper = None  # stops the work that is going on (Cancel)
         self.reviewing = False  # the cuts were found and wait for the person's OK (see self.review)
         self.updating = None  # the update that is being downloaded or installed: {"stop", "path"}
+        self.gpu_getting = None  # the NVIDIA pack being downloaded: {"stop"}
         self.player, self.playing, self.play_starting, self.mp3_started = player.Player(), None, False, None
         # Playing: one piece at a time. play_count tells the newest piece from the ones before it;
         # line: the piece Play under the picture is playing: {"from", "seconds", "started"}.
@@ -596,6 +667,8 @@ class MainWindow(QWidget):
 
         self.update_banner = UpdateBanner(self.start_update, self.cancel_update)  # shown when there is a new version
         lay.addWidget(self.update_banner)
+        self.gpu_banner = GpuBanner(self.get_gpu_pack, self.cancel_gpu_pack, self.answer_gpu_offer)
+        lay.addWidget(self.gpu_banner)  # shown once per version when an NVIDIA card can speed things up
         self.drop = DropArea(self.browse, self.play)
         lay.addWidget(self.drop)
 
@@ -1233,6 +1306,73 @@ class MainWindow(QWidget):
             banner.bar.hide()
             QTimer.singleShot(2500, self.quit_for_update)
 
+    # ---- the NVIDIA speed-up pack (gpu.py) ----------------------------------------------
+    def check_gpu_offer(self):
+        """At the start: offer the pack if an NVIDIA card is here and the offer is due (asked in
+        the background: ctranslate2 looks for the card)."""
+        try:
+            cfg = builder.load_config()
+        except (OSError, ValueError):
+            return
+        if not gpu.supported() or gpu.installed():
+            return
+
+        def run():
+            self.q.put(("gpu-due", gpu.offer_due(cfg)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def answer_gpu_offer(self, value):
+        """Not now (value: this version, asked again after the next update) or Don't ask again."""
+        try:
+            cfg = builder.load_config()
+            cfg["gpu_offer"] = value
+            builder.save_config(cfg)
+        except (OSError, ValueError):
+            pass  # only asked again next time
+
+    def get_gpu_pack(self):
+        if self.gpu_getting:
+            return
+        self.gpu_getting = state = {"stop": False}
+        self.gpu_banner.downloading()
+
+        def run():
+            try:
+                gpu.download(lambda got, total: self.q.put(("gpu-progress", (got, total))), lambda: state["stop"])
+                self.q.put(("gpu-done", ""))
+            except updates.Cancelled:
+                self.q.put(("gpu-failed", ""))
+            except Exception as e:  # noqa: BLE001  told to the person
+                self.q.put(("gpu-failed", str(e)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def cancel_gpu_pack(self):
+        if self.gpu_getting:
+            self.gpu_getting["stop"] = True
+            self.gpu_banner.cancel_btn.setEnabled(False)
+
+    def gpu_told(self, kind, msg):
+        banner = self.gpu_banner
+        if kind == "gpu-due":
+            if msg and not self.gpu_getting:
+                banner.offer()
+        elif kind == "gpu-progress":
+            if self.gpu_getting:
+                banner.downloading(*msg)
+        elif kind == "gpu-done":
+            self.gpu_getting = None
+            banner.say("The NVIDIA card will be used",
+                       "From the next search on, the start and end of the service are found on the graphics "
+                       "card. Settings → Speech models can turn it off.")
+        elif kind == "gpu-failed":
+            self.gpu_getting = None
+            if msg:
+                banner.say("NVIDIA's cuBLAS could not be downloaded", msg, again=True)
+            else:
+                banner.offer()  # cancelled: the offer is back
+
     def quit_for_update(self):
         self.close()
         ui.QApplication.instance().quit()
@@ -1468,6 +1608,9 @@ class MainWindow(QWidget):
             if kind.startswith("update"):  # a new version: found, downloading, installed
                 self.update_told(kind, msg)
                 continue
+            if kind.startswith("gpu"):  # the NVIDIA pack: looked for, downloading, done
+                self.gpu_told(kind, msg)
+                continue
             if kind == "wave":  # may come after the build is done; not for an older recording
                 if msg[0] == self.drop.path:
                     self.wave.set_levels(msg[1], msg[2], audio.DETAIL_PER_SECOND)
@@ -1566,6 +1709,8 @@ def run(argv):
         QTimer.singleShot(UPDATE_CHECK_MS, window.check_updates)
     # -psn_...: the process number older macOS passes to an app opened from the Finder.
     args = [a for a in argv[1:] if not a.startswith("-psn_")]
+    if not first_run:  # an NVIDIA card that could make listening faster: offered once per version (gpu.py)
+        QTimer.singleShot(GPU_CHECK_MS, window.check_gpu_offer)
     if first_run:
         QTimer.singleShot(200, lambda: window.settings(first_run=True))
     elif args:  # file dropped on the program icon
@@ -1623,6 +1768,10 @@ def uitest():
             raise RuntimeError("the play marker is not shown")
         window.update_banner.offer(updates.release_info({"tag_name": "v9.9.9", "body": "## What's new\n- **More.**"}),
                                    theme == "dark")
+        if theme == "dark":
+            window.gpu_banner.downloading(123_000_000, gpu.WHEEL_BYTES)
+        else:
+            window.gpu_banner.offer()
         window.result.show_result("Church Radio 2026-11-15.mp3", 3600.0, "Too long." if theme == "dark" else None)
         window.set_busy(True)  # (the Cancel button, and the light along the top line)
         drawn(window, "making")

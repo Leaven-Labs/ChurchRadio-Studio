@@ -366,6 +366,7 @@ def find_service_start(service, cfg, mode, log=print):
         log("Service start: nothing cut at the start.")
         return 0.0
     log(f'Searching for "{phrase}" in the first {prelude.SEARCH_MINUTES} min (takes about 30 s) ...')
+    prelude.set_speech_device(cfg.get("speech_device", "auto"))
     began = time.monotonic()
     found, start, note = prelude.find_start(
         service, phrase, mode, models_folder=cfg.get("models_folder", ""), log=log,
@@ -382,10 +383,10 @@ def find_service_start(service, cfg, mode, log=print):
 
 
 def find_service_end(service, cfg, start, log=print):
-    """Where the service ends: after the congregation's answer to "Go now in peace".
+    """Where the service ends: after the congregation's answer to the dismissal ("Go in peace").
 
     Cut right after "Thanks be to God" if it is heard shortly after the dismissal; if not, after
-    "and we will", else a few seconds after "Go now in peace". If "Go now in peace" is not heard, the old "Thanks be to God"
+    "and we will", else a few seconds after the dismissal. If the dismissal is not heard, the old "Thanks be to God"
     rule is the fallback (and the log says so).
     """
     total = audio.duration(service)
@@ -396,6 +397,7 @@ def find_service_end(service, cfg, start, log=print):
     minutes = cfg.get("end_search_minutes", prelude.END_SEARCH_MINUTES)
     log(f'Searching for "{phrase}" in the last {minutes} min (takes 1 to 3 min) ...')
     words_file = os.path.join(data_dir(), "end_words.txt")
+    prelude.set_speech_device(cfg.get("speech_device", "auto"))
     began = time.monotonic()
     found, end, note = prelude.find_end(service, total, phrase, after=start, search_minutes=minutes,
                                         models_folder=cfg.get("models_folder", ""), words_file=words_file,

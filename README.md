@@ -349,9 +349,20 @@ and cuts just before them.
 - The words heard are saved to `start_words.txt`.
 
 **End.** The app searches the last 10 minutes, with a more exact model, for the pastor's last words
-(default *"Go now in peace"*) and the answer (default *"Thanks be to God"*). It cuts just after the
+(default *"in peace"*, which matches "Go in peace", "Go now in peace" and "Now go in peace") and the
+answer (default *"Thanks be to God"*). It cuts just after the
 answer if it comes within 20 seconds, otherwise a few seconds after the pastor's words. An earlier
 "Thanks be to God" (after a reading) is never used. The words heard are saved to `end_words.txt`.
+
+**Faster with an NVIDIA graphics card (Windows).** If your PC has an NVIDIA card, the app offers
+once (and again after an update, if you said "Not now") to download NVIDIA's free cuBLAS library
+(568 MB to download, 788 MB on disk). The speech recognition then runs on the card: finding the start
+and end took 2 to 5 times less time on a GTX 1650 Super than on an 8-core processor. It is kept in
+`C:\ProgramData\ChurchRadio Studio
+vidia` through updates; it is taken only from NVIDIA's package on
+PyPI and used only if it matches its checksum. If the card or its driver fails, the app listens on the
+processor as before (the log says which it used). **Settings → Speech models** turns it off; delete
+the `nvidia` folder to remove it. Without a card, the app uses one thread per processor core.
 
 **Silences.** Silences in the service longer than 5 seconds are shortened. Silence at the start and
 end of each song, and at the end of the service, is removed, so there are no gaps.
@@ -528,7 +539,7 @@ editor for the rest (close the app first).
 | `start_phrase` | `Good morning` | Words that start the service. |
 | `start_min_sure` | `0.75` | An earlier "Good morning" less sure than this (75 %) is skipped. `0` = always use the first. |
 | `start_skip_minutes` | `5` | …but only if a surer one follows within this time. |
-| `end_phrase` | `Go now in peace` | The pastor's last words. Empty = nothing cut at the end. |
+| `end_phrase` | `in peace` | The pastor's last words (part of them is enough). Empty = nothing cut at the end. |
 | `end_answer_phrase` | `Thanks be to God` | The congregation's answer; the cut is right after it. Empty = no answer. |
 | `end_answer_window` | `20` | The answer must start within this many seconds. |
 | `end_answer_pad` | `0.5` | Seconds kept after the answer (on the Settings page). |
@@ -546,6 +557,8 @@ editor for the rest (close the app first).
 | `loudness_lufs` | `-16` | [Loudness](#loudness) of the MP3 (on the Settings page). `null` = not evened out. |
 | `compression` | 4:1 above -18 dB, +6 dB, limit -1 dB | `enabled`, `ratio`, `threshold_db`, `attack_ms` (20), `release_ms` (250), `makeup_db`, `limit_db`. |
 | `models_folder` | (none) | A folder that already holds the speech models. |
+| `speech_device` | `auto` | `auto`: the NVIDIA card when its pack is there (Windows); `cpu`: never (on the Settings page). |
+| `gpu_offer` | (none) | The version in which the NVIDIA pack was last offered and answered "Not now", or `never`. |
 | `setup_done` | `false` | Set to `false` to see the setup wizard again. |
 
 </details>
@@ -566,6 +579,8 @@ the songs' measured loudness (`loudness.json`), the cuts of recent recordings (`
 | The program (and ffmpeg) | `C:\Program Files\ChurchRadio Studio` (or `%LOCALAPPDATA%\Programs\ChurchRadio Studio` if installed for you only) | `/Applications/ChurchRadio Studio.app` | `~/.local/share/churchradio-studio` |
 | Your settings folder | `%APPDATA%\ChurchRadio Studio` | `~/Library/Application Support/ChurchRadio Studio` | `~/.config/churchradio-studio` |
 | The speech models (one copy per computer on Windows and Mac) | `C:\ProgramData\ChurchRadio Studio\models` | `/Users/Shared/ChurchRadio Studio/models` | `~/.cache/churchradio-studio/models` |
+| NVIDIA's cuBLAS, if downloaded ([faster with an NVIDIA card](#how-the-cuts-work)) | `C:\ProgramData\ChurchRadio Studio
+vidia` | | |
 
 To open your settings folder on Windows, paste `%APPDATA%\ChurchRadio Studio` into the File Explorer
 address bar; on a Mac, choose **Go → Go to Folder...** in the Finder. Uninstalling removes only the

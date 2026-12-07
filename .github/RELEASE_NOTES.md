@@ -10,9 +10,12 @@ The first start downloads the speech-recognition models once (about 620 MB); aft
 
 Already installed? Install the new version over the old one: it keeps your settings, songs, history and the speech models.
 
-## What's new in 1.6.2
+## What's new in 1.7.0
 
-- **Finding the start of the service is faster.** After the opening words ("Good morning"), the app used to listen five more minutes in case a clearer "Good morning" followed (chatter during the prelude is sometimes heard as one). Now it stops as soon as it has heard one it is sure of, because a later one would not change the cut. If the first one is unsure, it listens on as before. The cut it finds is the same as before.
-- **The words heard at the start are saved.** Each broadcast now saves `start_words.txt` in your settings folder, next to `end_words.txt`: every word the app heard at the start of the recording, with its time and how sure it was. The log also says how far into the recording it listened. If the start search is slow or the cut is wrong, include `start_words.txt` when you ask for help: it shows what the app heard during the prelude.
+- **Finding the end of the service is faster and misses less.** The pastor's last words are now found by *"in peace"* (it was *"Go now in peace"*). Pastors say it in several ways ("Go in peace", "Now go in peace", "So go in peace, serve the Lord"), and the speech recognition sometimes mishears the first word. When the words weren't found, the app listened to the whole last 10 minutes (up to 3½ minutes) and sometimes cut nothing at the end. On five real services, "in peace" found every end in under 30 seconds.
+  **If you installed an earlier version:** your settings keep the words you had. If Settings → "The pastor's last words" says *Go now in peace*, change it to *in peace*.
+- **Much faster with an NVIDIA graphics card (Windows).** If your PC has an NVIDIA card, the app offers to download NVIDIA's free cuBLAS library once (568 MB). The speech recognition then runs on the card: finding the start and end of the service took 2 to 5 times less time than on the processor. It is kept through updates, taken only from NVIDIA's own package and checked against its checksum. If the card ever fails, the app listens on the processor as before. **Settings → Speech models** turns it off.
+- **Listening is faster on most computers.** The speech recognition now uses one thread per processor core instead of every thread but one, which was 7 to 21 % faster on an 8-core PC.
+- The log now names the words from your settings when it explains the end cut (it always said "Go now in peace").
 
 See the [README](https://github.com/Leaven-Labs/ChurchRadio-Studio#readme) for how to use it. `SHA256SUMS.txt` holds the checksums of the three downloads.

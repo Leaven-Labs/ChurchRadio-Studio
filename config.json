@@ -38,7 +38,7 @@
   "start_phrase": "Good morning",
   "start_min_sure": 0.75,
   "start_skip_minutes": 5,
-  "end_phrase": "Go now in peace",
+  "end_phrase": "in peace",
   "end_answer_phrase": "Thanks be to God",
   "end_answer_window": 20,
   "end_answer_pad": 0.5,

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QGrou
                                QVBoxLayout, QWidget)
 
 import builder
+import gpu
 import churchyear
 import prelude
 import songs_window
@@ -200,6 +201,7 @@ class SettingsForm(QWidget):
         c.update(end_after_seconds=after, end_answer_pad=pad, check_updates=self.check_updates.isChecked())
         c["loudness_lufs"] = self.loudness.currentData()
         c["cue_sheet"] = self.cue_sheet.isChecked()
+        c["speech_device"] = "auto" if self.use_gpu.isChecked() else "cpu"
         c.update(broadcast_name=name, target_minutes=minutes, tolerance_seconds=tol,
                  date_format=self.date_format.currentData() or builder.DATE_FORMAT,
                  output_folder=self.output.text().strip(), intro=intro,
@@ -451,7 +453,7 @@ class SettingsForm(QWidget):
         # end_answer_pad in config.json).
         self.end_after = QLineEdit(f"{c.get('end_after_seconds', prelude.END_AFTER_SEC):g}")
         self.end_pad = QLineEdit(f"{c.get('end_answer_pad', prelude.END_ANSWER_PAD):g}")
-        self.row("The pastor's last words:", self.end_phrase, 'e.g. "Go now in peace"', width=260)
+        self.row("The pastor's last words:", self.end_phrase, 'e.g. "in peace" (for "Go in peace" and "Go now in peace")', width=260)
         self.row("Seconds kept after them:", self.end_after, "used when the answer is not heard", width=70)
         self.row("The congregation answers:", self.end_answer, "the cut is after this", width=260)
         self.row("Seconds kept after it:", self.end_pad, "0 = cut right at the last word", width=70)
@@ -499,6 +501,15 @@ class SettingsForm(QWidget):
         line.addWidget(self.dl_btn)
         line.addStretch()
         self.body.addLayout(line)
+        # The NVIDIA speed-up pack (gpu.py): offered by the main window; here it can be turned off.
+        self.use_gpu = QCheckBox("Use the NVIDIA graphics card when it is set up (2 to 5 times faster)")
+        self.use_gpu.setChecked(gpu.wanted(self.cfg))
+        self.gpu_note = ui.label("NVIDIA's cuBLAS is on this PC." if gpu.installed() else
+                                 "NVIDIA's cuBLAS is not on this PC. The app offers it when it finds an "
+                                 "NVIDIA card.", "sub", wrap=True)
+        for w in (self.use_gpu, self.gpu_note):
+            w.setVisible(gpu.supported())
+            self.body.addWidget(w)
 
     def show_models(self):
         """When the page is shown: are the models here already?"""

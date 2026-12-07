@@ -129,6 +129,46 @@ item. Remove it from this file once it is built.
 - **1.6.2: the faster start search and `start_words.txt` (below), nothing else.**
   `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To release: merge, then run
   the Release workflow (or push `v1.6.2`).
+- **1.7.0: the end phrase "in peace", one speech thread per physical core, the NVIDIA pack.**
+  `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To release: merge, then run
+  the Release workflow (or push `v1.7.0`).
+  - The NVIDIA pack (`gpu.py`, Windows only): cuBLAS 12 from NVIDIA's PyPI wheel (pinned URL, wheel and
+    DLL SHA-256), into `C:\ProgramData\ChurchRadio Studio
+vidia` (`CHURCHRADIO_GPU_DIR` for tests).
+    `mainwindow.GpuBanner` offers it at the start when `gpu.offer_due` (a card, no pack, `gpu_offer` not
+    this version or "never"); asked in the app, not the installer, because updates run Setup silently.
+    `prelude._get_model` loads on the card when `prelude._device()` says so (`speech_device` "auto",
+    the pack, a card; `builder` calls `set_speech_device` before each search); `gpu.load` tries a second
+    of silence first, and any failure means the CPU for the rest of that run (`gpu._failed`). Tried on
+    the maintainer's PC from source (download from PyPI, both searches on the card, a broken pack falls
+    back); not yet in the installed program.
+  - An existing config.json keeps its `end_phrase` (the notes
+  tell the user to change it); `prelude.speech_threads` = physical cores (`physical_cores`, no extra
+  package), at most `os.cpu_count() - 1`. The log notes name the phrases from the settings.
+- **Measured on real services (December 2026, the maintainer's PC: i7-10700, 8 cores / 16 threads,
+  GTX 1650 Super; OBS running; five Sundays; the harness and results were in C:\ChurchRadio-Test).**
+  - End phrase: "Go now in peace" missed "Now go in peace" and "So go in peace"; "Go in peace" missed
+    "Though now in peace" (how "Now go in peace" was heard once). A miss hears all 24 pieces (160-210 s)
+    and twice cut nothing. "in peace" (and "Go in peace" or "Go now in peace" together) found all five
+    after 1-3 pieces, 2-29 s. The blessing's "give you peace in the name" does not match.
+  - Threads: 8 were 7-21 % faster than 15 on every recording (the same pieces heard).
+  - The start search (`base.en`, faster-whisper's default temperature fallback) is not repeatable:
+    the same recording took 37 s or 110 s and the cut moved up to 2 s, as random re-decoding over the
+    prelude made "Good morning" more or less sure (75 % stops early). **Temperature 0 was tried and is
+    not safe there:** 2.4x faster and repeatable, but 3 of 10 runs went wrong: an off-microphone "Good
+    morning" 6 s early, a "Go on. Go on." loop that hid the greeting (nothing cut), and loops over the
+    organ ("oh, oh, oh") that `choose_start` took for a choir (1.5 min of prelude kept). The fallback
+    is what breaks those loops. Keep it until a better start rule is tried.
+  - A clue for that rule: on all five Sundays the pastor's microphone opens at about -20 dB right after
+    a dip (four had digital silence, -180 dB, for 0.5-4 s); the organ and room chatter sit at -25 to
+    -35 dB. "No sure hit: use the surest" picked chatter on 11.01 (5:09 and 5:17, the pastor at 5:22.5).
+  - GPU (CUDA, `int8_float16`): the end search 2-5x faster than 8 threads (all 24 pieces: 36 s
+    against 168 s), five services in 228 s against 607 s. Only `cublas64_12.dll` and
+    `cublasLt64_12.dll` are needed (`nvidia-cublas-cu12==12.8.4.1` with ctranslate2 4.9.1; 541 MB
+    download, 750 MB unpacked); the `cudnn64_9.dll` in the ctranslate2 wheel is enough, cuDNN's own
+    package (661 MB) was never loaded. ctranslate2 loads cuBLAS with a plain LoadLibrary: its folder
+    must be on PATH, `os.add_dll_directory` alone fails. The GPU heard some words differently (11.22: the
+    real "and we will" where the CPU heard "Thank you, Mr. President"; end cut 1.3 s later).
 - **Speed of the end search (December 2026).** The end is heard from the end backwards and stops once
   "Go now in peace" and all after it are heard (`prelude._hear_in_pieces(enough=...)`, PR 28); the log
   times both searches. Each piece is decoded at temperature 0 only (no re-try at higher temperatures).

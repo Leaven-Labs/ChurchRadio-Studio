@@ -5,10 +5,12 @@ fixed folder per PC (``C:\\ProgramData\\ChurchRadio Studio\\models`` on Windows)
 ``models_folder`` in config.json overrides that. On first run the models are downloaded
 once (about 620 MB) and then loaded offline with no network call.
 """
+import glob
 import os
 import platform
 import re
 import shutil
+import subprocess
 import threading
 from difflib import SequenceMatcher
 
@@ -39,11 +41,17 @@ LOOKBACK_SEC = 15 * 60  # only look this far back from "Good morning"
 
 MODES = ("Auto", "Organ start", "Keep start")
 
-# Service end: the pastor's last words are "Go now in peace" and the congregation answers
+# Service end: the pastor's dismissal ("Go in peace", end_phrase) and the congregation answers
 # "Thanks be to God": the cut is right after that answer. If the answer is not heard, the cut is
 # after "and we will" if it is heard right after the dismissal, else end_after_seconds after
-# "Go now in peace". Only when "Go now in peace" is not heard at all does the old rule apply.
-END_PHRASE = "Go now in peace"
+# the dismissal. Only when the dismissal is not heard at all does the old rule apply.
+# "in peace", not "Go now in peace": the pastor says it in several ways ("Go now in peace", "Now go
+# in peace", "So go in peace", "Go in peace, serve the Lord") and the recogniser mishears the first
+# word ("Though now in peace"). On five real services (December 2026) "Go now in peace" missed two and
+# "Go in peace" one, so the end search heard all of the last 10 min (up to 3.5 min) and on two of them
+# cut nothing; "in peace" found every end after 1 to 3 pieces. An earlier "in peace" (the blessing,
+# the prayers) does no harm: the search goes backwards and the last one is used.
+END_PHRASE = "in peace"
 END_ANSWER_PHRASE = "Thanks be to God"  # the congregation's answer: the real end of the service
 END_ANSWER_WINDOW = 20.0  # the answer counts only if it starts this long after "Go now in peace"
 END_ANSWER_PAD = 0.5      # keep a little audio after the answer
@@ -150,8 +158,11 @@ def snappy_cut(cut, words):
 
 def choose_end(dismissal, words=(), alt=(), after=END_AFTER_SEC, alt_window=END_ALT_WINDOW,
                alt_pad=END_ALT_PAD, thanks=(), peace=(), answer=(), answer_window=END_ANSWER_WINDOW,
-               answer_pad=END_ANSWER_PAD):
+               answer_pad=END_ANSWER_PAD, phrase=END_PHRASE, answer_phrase=END_ANSWER_PHRASE,
+               alt_phrase=END_ALT_PHRASE):
     """(cut point or None, note).
+
+    phrase, answer_phrase, alt_phrase: the words searched for, only to name them in the note.
 
     dismissal: the "Go now in peace" matches as (start, end) (the last one is used).
     words: all words heard as (text, start, end).
@@ -173,15 +184,15 @@ def choose_end(dismissal, words=(), alt=(), after=END_AFTER_SEC, alt_window=END_
         t = next((m for m in answer if d[1] - 0.5 <= m[0] <= d[1] + answer_window), None)
         if t:
             cut = snappy_cut(t[1] + answer_pad, words)
-            return cut, f'"{END_ANSWER_PHRASE}" right after "{END_PHRASE}" ({_fmt(d[1])}), cut right after it'
+            return cut, f'"{answer_phrase}" right after "{phrase}" ({_fmt(d[1])}), cut right after it'
         a = next((m for m in alt if d[1] - 0.5 <= m[0] <= d[1] + alt_window), None)
         if a:
             cut = snappy_cut(a[1] + alt_pad, words)   # never cut in the middle of a word
-            return cut, (f'"{END_ANSWER_PHRASE}" not heard; "and we will" right after "{END_PHRASE}" '
+            return cut, (f'"{answer_phrase}" not heard; "{alt_phrase}" right after "{phrase}" '
                          f'({_fmt(d[1])}), cut right after it')
         cut = d[1] + after
         cut = snappy_cut(cut, words)
-        return cut, f'"{END_ANSWER_PHRASE}" not heard; cut {after:g} s after "{END_PHRASE}" ({_fmt(d[1])})'
+        return cut, f'"{answer_phrase}" not heard; cut {after:g} s after "{phrase}" ({_fmt(d[1])})'
     return _choose_end_old(thanks, dismissal, words=words, peace=peace)
 
 
@@ -365,33 +376,116 @@ def _model_ready(folder, name):
     return _model_path(folder, name) is not None
 
 
+def physical_cores():
+    """The number of physical CPU cores, or None if it cannot be told (then the caller guesses).
+
+    Windows: GetLogicalProcessorInformationEx; Mac: sysctl hw.physicalcpu; Linux: the distinct
+    (package, core) pairs under /sys/devices/system/cpu. No extra package is needed.
+    """
+    try:
+        system = platform.system()
+        if system == "Windows":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            size = wintypes.DWORD(0)
+            k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))  # 0 = RelationProcessorCore
+            buf = ctypes.create_string_buffer(size.value)
+            if not size.value or not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
+                return None
+            n, off = 0, 0
+            while off < size.value:  # each entry: Relationship (DWORD), Size (DWORD), ...
+                n += 1
+                off += int.from_bytes(buf.raw[off + 4:off + 8], "little")
+            return n or None
+        if system == "Darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, timeout=5)
+            return int(out.stdout.strip()) or None
+        cores = set()
+        for cpu in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology"):
+            with open(os.path.join(cpu, "physical_package_id")) as p, open(os.path.join(cpu, "core_id")) as c:
+                cores.add((p.read().strip(), c.read().strip()))
+        return len(cores) or None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def speech_threads():
+    """CPU threads for the speech models: one per physical core, at most all threads but one.
+
+    Measured on an 8-core, 16-thread PC (December 2026, five real services, OBS running):
+    8 threads were 7 to 21 % faster than 15 every time (the two threads of one core share it,
+    and more threads only wait on each other). The "all but one" cap keeps a thread free for
+    the window on a PC whose cores have one thread each (as before).
+    """
+    logical = os.cpu_count() or 4
+    return max(1, min(physical_cores() or logical, logical - 1))
+
+
+_speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it chose ("cuda", "cpu" or None)
+_model_on = {}                     # model name -> "cuda" or "cpu"
+
+
+def set_speech_device(setting="auto"):
+    """speech_device from config.json: "auto" uses the NVIDIA card when the speed-up pack is there
+    (gpu.py), "cpu" never does. Also call it after the pack is downloaded: the choice is made again
+    at the next model asked for."""
+    _speech_device[:] = [str(setting or "auto").lower(), None]
+
+
+def _device():
+    if _speech_device[1] is None:
+        import gpu
+        _speech_device[1] = "cuda" if gpu.ready({"speech_device": _speech_device[0]}) else "cpu"
+    return _speech_device[1]
+
+
 def _get_model(models_folder="", name=MODEL_NAME, log=None):
     """Load a model, downloading only on first run.
 
     If the model files are already in the folder it is loaded straight from disk
     (no network); otherwise it is downloaded once to the fixed per-PC folder.
-    ``log`` receives one line: "loaded from <path>" or "downloading to <path> (first run only)".
+    On the NVIDIA card when set_speech_device allows it and the card works (gpu.load tries it),
+    else on the CPU with speech_threads() threads.
+    ``log`` receives one line per model: where it was loaded from and what it runs on, or
+    "downloading to <path> (first run only)".
     """
     folder = _models_dir(models_folder)
     path = _model_path(folder, name)  # existing model (no download) or None
-    if name not in _models:
+    # Loaded again only if the device it is on is no longer the one chosen (the pack was downloaded,
+    # the setting changed, the card failed). A model put into _models from outside is kept as it is.
+    if name not in _models or (name in _model_on and _model_on[name] != (_device() if path else "cpu")):
         with _model_lock:
-            if name not in _models:
+            want = _device() if path else "cpu"  # a model being downloaded is loaded on the CPU
+            if name not in _models or (name in _model_on and _model_on[name] != want):
                 try:
                     from faster_whisper import WhisperModel
                 except ImportError:
                     raise RuntimeError("Speech recognition is not installed. Run: pip install faster-whisper")
-                threads = max(1, (os.cpu_count() or 4) - 1)
-                if path:
-                    _models[name] = WhisperModel(path, device="cpu",
-                                                 compute_type="int8", cpu_threads=threads)
+                model = None
+                if want == "cuda":
+                    import gpu
+                    model = gpu.load(path, log)
+                    if model is None:  # the card failed: the CPU from now on (gpu remembers why)
+                        _speech_device[1] = "cpu"
+                threads = speech_threads()
+                if model is not None:
+                    _model_on[name] = "cuda"
+                elif path:
+                    model = WhisperModel(path, device="cpu", compute_type="int8", cpu_threads=threads)
+                    _model_on[name] = "cpu"
                 else:
-                    _models[name] = WhisperModel(name, device="cpu", compute_type="int8",
-                                                 cpu_threads=threads, download_root=folder)
+                    model = WhisperModel(name, device="cpu", compute_type="int8",
+                                         cpu_threads=threads, download_root=folder)
+                    _model_on[name] = "cpu"
+                _models[name] = model
+                _logged_models.discard(name)
     if log and name not in _logged_models:  # one line per model, not one per piece of audio
         _logged_models.add(name)
+        on = {"cuda": " (runs on the NVIDIA card)",
+              "cpu": f" (runs on the CPU, {speech_threads()} threads)"}.get(_model_on.get(name), "")
         if path:
-            log(f"Model {name}: loaded from {path}")
+            log(f"Model {name}: loaded from {path}{on}")
         else:
             log(f"Model {name}: downloading to {folder} (first run only)")
     return _models[name]
@@ -666,16 +760,17 @@ def find_end(src, total, phrase=END_PHRASE, after=0.0, search_minutes=END_SEARCH
     answers = ((answer_phrase,) + ANSWER_OTHER) if answer_phrase.strip() else ()
     answer = sorted(m for p in answers for m in phrase_matches(words, p))
     if dismissal and log:
-        _log_answers(words, dismissal[-1], answer, answer_window, log)
+        _log_answers(words, dismissal[-1], answer, answer_window, log, phrase, answer_phrase)
     if dismissal:
         # The cut is right at the chosen words ("Thanks be to God" or "and we will" + the small
-        # pad, or "Go now in peace" + the seconds). No extra pad -- "5 s" means 5 s after.
+        # pad, or the dismissal + the seconds). No extra pad -- "5 s" means 5 s after.
         found, note = choose_end(dismissal, words, alt, after=end_after, alt_window=alt_window,
                                  alt_pad=alt_pad, answer=answer, answer_window=answer_window,
-                                 answer_pad=answer_pad)
+                                 answer_pad=answer_pad, phrase=phrase, answer_phrase=answer_phrase,
+                                 alt_phrase=alt_phrase)
         pad = 0.0
     else:
-        # "Go now in peace" not heard: fall back to the old "Thanks be to God" rule (1 s pad).
+        # The dismissal not heard: fall back to the old "Thanks be to God" rule (1 s pad).
         thanks = sorted(m for p in (END_PHRASE_FALLBACK,) + ANSWER_OTHER for m in phrase_matches(words, p))
         peace = phrase_matches(words, DISMISSAL_OTHER)
         serve = sorted(phrase_matches(words, DISMISSAL_PHRASE) + peace)
@@ -688,12 +783,12 @@ def find_end(src, total, phrase=END_PHRASE, after=0.0, search_minutes=END_SEARCH
     return found, end_point(found, total, pad), note
 
 
-def _log_answers(words, d, answer, window, log):
-    """One log line per "Thanks be to God" heard soon after "Go now in peace", with how sure
+def _log_answers(words, d, answer, window, log, phrase=END_PHRASE, answer_phrase=END_ANSWER_PHRASE):
+    """One log line per "Thanks be to God" heard soon after the dismissal, with how sure
     the recogniser was of it (for checking a wrong cut; the cut does not depend on it)."""
     for a, b in answer:
         if d[1] - 0.5 <= a <= d[1] + window:
             inside = [w for w in words if a <= w[1] <= b and len(w) > 3]
             sure = sum(w[3] for w in inside) / len(inside) if inside else 0.0
-            log(f'"{END_ANSWER_PHRASE}" heard at {_fmt(a)}, {a - d[1]:.1f} s after "{END_PHRASE}" '
+            log(f'"{answer_phrase}" heard at {_fmt(a)}, {a - d[1]:.1f} s after "{phrase}" '
                 f'(sure {sure:.0%}): ' + " ".join(w[0].strip() for w in words if a <= w[1] <= b))

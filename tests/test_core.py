@@ -7,6 +7,7 @@ import time
 import types
 import unittest
 from unittest import mock
+from urllib import request as urllib_request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Never touch the real user folder (%APPDATA%\ChurchRadio Studio) from the tests.
@@ -946,6 +947,168 @@ class Prelude(unittest.TestCase):
 
     def test_no_end_phrase(self):
         self.assertEqual(prelude.find_end("x.mkv", 3600.0, phrase=""), (None, 3600.0, ""))
+
+
+class EndPhrase(unittest.TestCase):
+    """The default end phrase "in peace" (December 2026), measured on five real services."""
+
+    @staticmethod
+    def _said(text, start=100.0):
+        return [(w, start + i * 0.3, start + i * 0.3 + 0.25) for i, w in enumerate(text.split())]
+
+    def test_every_dismissal_heard_on_real_services_matches(self):
+        # how the recogniser heard the pastor on five Sundays: "Go now in peace" missed two of them,
+        # "Go in peace" the third
+        for heard in ("Go now in peace to love and serve", "Now go in peace, be, live as,",
+                      "So go in peace, be to be and make disciples", "Though now in peace to be, to live as,",
+                      "Go in peace, serve the Lord."):
+            self.assertTrue(prelude.phrase_matches(self._said(heard), prelude.END_PHRASE), heard)
+
+    def test_blessing_is_not_the_dismissal(self):
+        # the benediction just before it: "...give you peace in the name of the Father"
+        self.assertEqual(prelude.phrase_matches(self._said("look upon you and give you peace in the name of"),
+                                                prelude.END_PHRASE), [])
+
+    def test_the_note_names_the_phrases_searched_for(self):
+        go = [(3400.0, 3402.0)]
+        note = prelude.choose_end(go, alt=[(3403.0, 3403.8)], phrase="Go forth", answer_phrase="Amen",
+                                  alt_phrase="we go")[1]
+        self.assertIn('"Go forth"', note)
+        self.assertIn('"Amen" not heard; "we go"', note)
+        self.assertNotIn(prelude.END_PHRASE, note)
+
+
+class SpeechThreads(unittest.TestCase):
+    def _threads(self, physical, logical):
+        with mock.patch.object(prelude, "physical_cores", return_value=physical), \
+                mock.patch.object(prelude.os, "cpu_count", return_value=logical):
+            return prelude.speech_threads()
+
+    def test_one_thread_per_physical_core(self):
+        self.assertEqual(self._threads(8, 16), 8)   # the measured PC: 8 beat 15
+        self.assertEqual(self._threads(6, 12), 6)
+
+    def test_never_more_than_all_threads_but_one(self):
+        self.assertEqual(self._threads(4, 4), 3)    # no hyper-threading: as before
+        self.assertEqual(self._threads(1, 1), 1)
+
+    def test_unknown_cores_falls_back_as_before(self):
+        self.assertEqual(self._threads(None, 16), 15)
+        self.assertEqual(self._threads(None, None), 3)
+
+    def test_physical_cores_on_this_computer(self):
+        n = prelude.physical_cores()
+        self.assertTrue(n is None or 1 <= n <= (os.cpu_count() or n))
+
+
+class GpuPack(unittest.TestCase):
+    """The NVIDIA speed-up pack (gpu.py), with a small made-up NVIDIA package (no internet)."""
+
+    def setUp(self):
+        import gpu
+        import hashlib
+        import zipfile
+        self.gpu = gpu
+        self.tmp = tempfile.mkdtemp()
+        self.dir = os.path.join(self.tmp, "nvidia")
+        files = {"a.dll": b"cublas" * 1000, "b.dll": b"cublasLt" * 1000}
+        self.wheel = os.path.join(self.tmp, "fake.whl")
+        with zipfile.ZipFile(self.wheel, "w") as z:
+            for n, data in files.items():
+                z.writestr("nvidia/cublas/bin/" + n, data)
+            z.writestr(gpu.LICENSE[0], "NVIDIA license text")
+        sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+        with open(self.wheel, "rb") as fh:
+            wheel = fh.read()
+        self.url = "file:" + urllib_request.pathname2url(self.wheel)
+        self.patches = [mock.patch.dict(os.environ, {"CHURCHRADIO_GPU_DIR": self.dir}),
+                        mock.patch.object(gpu, "WHEEL_SHA256", sha(wheel)),
+                        mock.patch.object(gpu, "WHEEL_BYTES", len(wheel)),
+                        mock.patch.object(gpu, "FILES", {n: ("nvidia/cublas/bin/" + n, len(d), sha(d))
+                                                         for n, d in files.items()}),
+                        mock.patch.object(gpu, "supported", return_value=True)]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in reversed(self.patches)])
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_download_checks_and_puts_the_dlls_in_place(self):
+        seen = []
+        self.assertFalse(self.gpu.installed())
+        self.gpu.download(lambda got, total: seen.append((got, total)), url=self.url)
+        self.assertTrue(self.gpu.installed())
+        self.assertEqual(sorted(os.listdir(self.dir)), ["NVIDIA License.txt", "a.dll", "b.dll"])  # no wheel left
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+        self.assertEqual(seen[-1][0], seen[-1][1])
+
+    def test_a_changed_download_is_not_used(self):
+        with mock.patch.object(self.gpu, "WHEEL_SHA256", "0" * 64):
+            with self.assertRaises(self.gpu.GpuError):
+                self.gpu.download(url=self.url)
+        self.assertFalse(os.path.exists(self.dir))
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+
+    def test_a_changed_dll_is_not_used(self):
+        files = dict(self.gpu.FILES)
+        files["b.dll"] = files["b.dll"][:2] + ("1" * 64,)
+        with mock.patch.object(self.gpu, "FILES", files):
+            with self.assertRaises(self.gpu.GpuError):
+                self.gpu.download(url=self.url)
+        self.assertFalse(os.path.exists(self.dir))
+
+    def test_only_the_pinned_address(self):
+        with self.assertRaises(self.gpu.GpuError):
+            self.gpu.download(url="https://example.com/" + self.gpu.WHEEL)
+
+    def test_cancel_leaves_nothing(self):
+        import updates
+        with self.assertRaises(updates.Cancelled):
+            self.gpu.download(stopped=lambda: True, url=self.url)
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+
+    def test_offered_once_per_version_when_a_card_is_here(self):
+        due = self.gpu.offer_due
+        self.assertFalse(due({}, cards=0))
+        self.assertTrue(due({}, cards=1))
+        self.assertTrue(due({"gpu_offer": "0.0.1"}, cards=1))  # answered "Not now" before an update
+        self.assertFalse(due({"gpu_offer": paths.version()}, cards=1))
+        self.assertFalse(due({"gpu_offer": "never"}, cards=1))
+        self.assertFalse(due({"speech_device": "cpu"}, cards=1))
+        self.gpu.download(url=self.url)
+        self.assertFalse(due({}, cards=1))  # already here
+
+    def test_the_card_failing_falls_back_to_the_cpu(self):
+        prelude.set_speech_device("auto")
+        loaded = []
+
+        class Model:
+            def __init__(self, path, device, **kw):
+                loaded.append(device)
+
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = Model
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake}), \
+                mock.patch.object(self.gpu, "ready", return_value=True), \
+                mock.patch.object(self.gpu, "load", return_value=None) as load, \
+                mock.patch.object(prelude, "_models_dir", return_value=self.tmp), \
+                mock.patch.object(prelude, "_model_path", return_value=self.tmp), \
+                mock.patch.dict(prelude._models, clear=True), mock.patch.dict(prelude._model_on, clear=True):
+            lines = []
+            prelude._get_model("", "base.en", log=lines.append)
+            prelude._get_model("", "small.en", log=lines.append)
+        self.assertEqual(load.call_count, 1)   # tried once; then the CPU for this run of the app
+        self.assertEqual(loaded, ["cpu", "cpu"])
+        self.assertTrue(all("the CPU" in l for l in lines), lines)
+        prelude.set_speech_device("auto")
+
+    def test_cpu_setting_never_tries_the_card(self):
+        prelude.set_speech_device("cpu")
+        with mock.patch.object(self.gpu, "card_count", side_effect=AssertionError("asked")):
+            self.assertEqual(prelude._device(), "cpu")
+        prelude.set_speech_device("auto")
 
 
 class Paths(unittest.TestCase):

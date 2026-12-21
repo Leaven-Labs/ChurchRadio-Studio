@@ -7,28 +7,28 @@
 # To work the whole list out again:
 #   printf 'PySide6-Essentials>=6.8\nnumpy\nfaster-whisper\nchurchyear @ git+https://github.com/Leaven-Labs/churchyear@v1.0.0\n' | uv pip compile - --universal --python-version 3.12 --no-header --no-annotate
 anyio==4.16.0 ; sys_platform != 'emscripten'
-av==19.0.2
+av==19.1.0
 churchyear @ git+https://github.com/Leaven-Labs/churchyear@5142751d65a3e41e2d74edd6a57a249360a587ed
 click==8.5.1
 colorama==0.4.6 ; sys_platform == 'win32'
-ctranslate2==4.9.1
+ctranslate2==4.9.3
 faster-whisper==1.2.1
-filelock==4.3.2
-flatbuffers==25.12.19
+filelock==4.6.1
+flatbuffers==26.12.11
 fsspec==2026.9.0
 h11==0.16.0 ; sys_platform != 'emscripten'
-hf-xet==1.8.0 ; platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'
-httpcore2==2.17.0 ; sys_platform != 'emscripten'
-httpx2==2.17.0
+hf-xet==1.8.2 ; platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
+httpx2==2.18.1
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
-huggingface-hub==2.5.0
-idna==3.20
+huggingface-hub==2.7.0
+idna==3.22
 numpy==2.5.5
 onnxruntime==1.32.0
 packaging==26.4
-protobuf==7.36.2
+protobuf==7.37.0
 pyside6-essentials==6.12.1
-pyyaml==6.0.4
+pyyaml==6.0.5
 shiboken6==6.12.1
 tokenizers==0.23.3
 tqdm==4.70.1

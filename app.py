@@ -2,7 +2,8 @@
 make the broadcast MP3.
 
 With --build it makes the broadcast with no window instead (cli.py), for Task Scheduler.
---selftest loads the speech models and --uitest makes every window once (for the release build)."""
+--selftest loads the speech models (--selftest parakeet: Parakeet) and --uitest makes every window
+once (for the release build)."""
 import multiprocessing
 import sys
 
@@ -13,19 +14,39 @@ import paths
 import prelude
 
 
-def _selftest():
-    """--selftest: only load the speech models (base.en + small.en) and exit. No window.
+def _selftest_parakeet(cfg):
+    """Download Parakeet if it is not here, hear a second of silence with it, and say what it ran on."""
+    import numpy as np
+    print(f"selftest: model Parakeet: {'PRESENT' if prelude.speech_ready(cfg) else 'MISSING'} before load")
+    try:
+        prelude.fetch_speech(cfg)
+        prelude.set_speech(cfg)
+        model = prelude._get_model(cfg.get("models_folder", ""), log=lambda line: print(f"selftest: {line}"))
+        list(model.transcribe(np.zeros(16000, dtype=np.float32))[0])
+        on = {"cuda": "the NVIDIA card", "mlx": "MLX", "cpu": "the CPU"}[prelude._model_on["parakeet"]]
+        print(f"selftest: Parakeet: runs on {on}")
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"selftest: model Parakeet: FAILED to load ({e})")
+        return False
+
+
+def _selftest(argv):
+    """--selftest: only load the speech models (base.en + small.en) and exit. No window. With Parakeet
+    chosen in the settings, or as "--selftest parakeet", that is loaded instead.
 
     For each model it prints the on-disk state *before* loading (the smoke test asserts on this)
     and then whether it loaded:
       "model base.en: PRESENT before load"   -> "model base.en: loaded from <path>"
       "model base.en: MISSING before load"   -> "model base.en: downloaded to <path> (first run only)"
     """
-    models_folder = ""
     try:
-        models_folder = builder.load_config().get("models_folder", "")
+        cfg = builder.load_config()
     except (OSError, ValueError):
-        models_folder = ""
+        cfg = {}
+    if "parakeet" in argv:
+        cfg = {**cfg, "speech_engine": "parakeet"}
+    models_folder = cfg.get("models_folder", "")
 
     root = prelude._models_dir(models_folder)
     print(f"selftest: {paths.APP_NAME} version {paths.version()}")
@@ -38,7 +59,10 @@ def _selftest():
         print(f"selftest: ffmpeg NOT FOUND ({e})")
     print(f"selftest: models folder = {root}")
     ok = True
-    for name in (prelude.MODEL_NAME, prelude.END_MODEL_NAME):
+    names = (prelude.MODEL_NAME, prelude.END_MODEL_NAME)
+    if prelude.engine_of(cfg) == "parakeet":
+        ok, names = _selftest_parakeet(cfg), ()
+    for name in names:
         # Check the on-disk state BEFORE loading: this is what the smoke test asserts on.
         before = prelude._model_ready(root, name)
         print(f"selftest: model {name}: {'PRESENT' if before else 'MISSING'} before load")
@@ -70,7 +94,7 @@ def main():
     if cli.build_args(sys.argv[1:]):  # --build: no window, for Task Scheduler
         sys.exit(cli.main(sys.argv[1:]))
     if "--selftest" in sys.argv:
-        _selftest()
+        _selftest(sys.argv)
         return
     # The window parts (Qt) are loaded only now: --build and --selftest run without them, also on
     # a computer with no screen.

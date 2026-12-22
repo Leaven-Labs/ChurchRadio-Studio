@@ -286,9 +286,13 @@ def recording_key(path):
 
 def cut_settings(cfg, mode, cut_end):
     """What the app's own cuts depend on: the Start mode, the end cut, and the settings of the words
-    it listens for (start_* and end_* in config.json)."""
+    it listens for (start_* and end_* in config.json). And the speech engine, if it is not Whisper
+    (left out then, so that the cuts remembered before there was a choice still count)."""
     mode = mode or cfg.get("service_start", "Auto")
     words = {k: v for k, v in cfg.items() if k.startswith(("start_", "end_"))}
+    engine = prelude.engine_of(cfg)
+    if engine != "whisper":
+        words["speech_engine"] = engine
     return json.dumps([mode, bool(cut_end), words], sort_keys=True, default=str)
 
 
@@ -359,14 +363,19 @@ def took(began):
     return f"{s // 60} min {s % 60} s" if s >= 60 else f"{s} s"
 
 
+def expected(cfg, whisper_takes):
+    """How long a search takes, for the log (known for Whisper only)."""
+    return f" (takes {whisper_takes})" if prelude.engine_of(cfg) == "whisper" else ""
+
+
 def find_service_start(service, cfg, mode, log=print):
     """Seconds to skip at the start of the service (the organ prelude)."""
     phrase = cfg.get("start_phrase", "Good morning").strip()
     if mode == "Keep start" or not phrase:
         log("Service start: nothing cut at the start.")
         return 0.0
-    log(f'Searching for "{phrase}" in the first {prelude.SEARCH_MINUTES} min (takes about 30 s) ...')
-    prelude.set_speech_device(cfg.get("speech_device", "auto"))
+    log(f'Searching for "{phrase}" in the first {prelude.SEARCH_MINUTES} min{expected(cfg, "about 30 s")} ...')
+    prelude.set_speech(cfg)
     began = time.monotonic()
     found, start, note = prelude.find_start(
         service, phrase, mode, models_folder=cfg.get("models_folder", ""), log=log,
@@ -395,9 +404,9 @@ def find_service_end(service, cfg, start, log=print):
         log("Service end: nothing cut at the end.")
         return None
     minutes = cfg.get("end_search_minutes", prelude.END_SEARCH_MINUTES)
-    log(f'Searching for "{phrase}" in the last {minutes} min (takes 1 to 3 min) ...')
+    log(f'Searching for "{phrase}" in the last {minutes} min{expected(cfg, "1 to 3 min")} ...')
     words_file = os.path.join(data_dir(), "end_words.txt")
-    prelude.set_speech_device(cfg.get("speech_device", "auto"))
+    prelude.set_speech(cfg)
     began = time.monotonic()
     found, end, note = prelude.find_end(service, total, phrase, after=start, search_minutes=minutes,
                                         models_folder=cfg.get("models_folder", ""), words_file=words_file,
@@ -530,6 +539,7 @@ def build(service, cfg=None, date=None, log=print, start_mode=None, warn=None, c
             rows = catalog.update(songs_csv(), cfg.get("song_folders") or [], audio.duration, log,
                                   get_edges=(lambda f: audio.edge_silence(f, silence_db)) if trim else None)
             if cfg.get("check_song_words", True):
+                prelude.set_speech(cfg)
                 catalog.check_words(
                     songs_csv(), rows,
                     lambda f, d: prelude.count_words(f, d, cfg.get("models_folder", ""), log=log),

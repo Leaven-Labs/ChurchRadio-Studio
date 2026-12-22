@@ -30,6 +30,6 @@ download the newest version from the [Releases](../../releases) page and install
 
 In scope: the ChurchRadio Studio app, its installer, and the release build in this repository.
 
-Problems in the software it includes, such as FFmpeg, faster-whisper or the Whisper speech models,
+Problems in the software it includes, such as FFmpeg, faster-whisper, onnx-asr, MLX or the speech models,
 should be reported to those projects. If such a problem affects ChurchRadio Studio, please tell us
 as well so we can ship an updated release.

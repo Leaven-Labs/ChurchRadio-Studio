@@ -10,12 +10,10 @@ The first start downloads the speech-recognition models once (about 620 MB); aft
 
 Already installed? Install the new version over the old one: it keeps your settings, songs, history and the speech models.
 
-## What's new in 1.7.0
+## What's new in 1.8.0
 
-- **Finding the end of the service is faster and misses less.** The pastor's last words are now found by *"in peace"* (it was *"Go now in peace"*). Pastors say it in several ways ("Go in peace", "Now go in peace", "So go in peace, serve the Lord"), and the speech recognition sometimes mishears the first word. When the words weren't found, the app listened to the whole last 10 minutes (up to 3½ minutes) and sometimes cut nothing at the end. On five real services, "in peace" found every end in under 30 seconds.
-  **If you installed an earlier version:** your settings keep the words you had. If Settings → "The pastor's last words" says *Go now in peace*, change it to *in peace*.
-- **Much faster with an NVIDIA graphics card (Windows).** If your PC has an NVIDIA card, the app offers to download NVIDIA's free cuBLAS library once (568 MB). The speech recognition then runs on the card: finding the start and end of the service took 2 to 5 times less time than on the processor. It is kept through updates, taken only from NVIDIA's own package and checked against its checksum. If the card ever fails, the app listens on the processor as before. **Settings → Speech models** turns it off.
-- **Listening is faster on most computers.** The speech recognition now uses one thread per processor core instead of every thread but one, which was 7 to 21 % faster on an 8-core PC.
-- The log now names the words from your settings when it explains the end cut (it always said "Go now in peace").
+- **A second speech recognition to choose: Parakeet, by NVIDIA.** Under **Settings → Speech models** you can now choose Whisper (as before) or Parakeet. In one test on a processor, with read speech over an organ-like sound, Parakeet took a fifth of the time and heard more of the quiet words. That was not a real service, so check its cuts the first few times. Whisper stays the usual one: if you change nothing, nothing changes.
+- **Parakeet runs on what your computer has:** the processor on any computer (646 MB to download once), an Apple-silicon Mac's graphics processor with macOS 15 or newer (3.1 GB), or an NVIDIA card on Windows (3.2 GB, with a current NVIDIA driver). If the card or the Mac's graphics processor can't be used, the app listens on the processor.
+- **Run on (Windows):** choose the NVIDIA card or the processor, for either speech recognition.
 
 See the [README](https://github.com/Leaven-Labs/ChurchRadio-Studio#readme) for how to use it. `SHA256SUMS.txt` holds the checksums of the three downloads.

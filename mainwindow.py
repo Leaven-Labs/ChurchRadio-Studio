@@ -21,6 +21,7 @@ import churchyear
 import servicecal
 import cli
 import gpu
+import parakeet
 import paths
 import player
 import prelude
@@ -362,9 +363,9 @@ class UpdateBanner(QFrame):
 
 
 class GpuBanner(QFrame):
-    """The card that offers the NVIDIA speed-up pack (gpu.py) once per version of the app, when an
-    NVIDIA card is here and the pack is not. on_get: Download was clicked; on_cancel: stop it;
-    on_answer(value): remember the answer in gpu_offer (the version, or "never")."""
+    """The card that offers the chosen speech engine's NVIDIA pack (gpu.py) once per version of the app,
+    when an NVIDIA card is here and the pack is not. on_get: Download was clicked; on_cancel: stop it;
+    on_answer(value): remember the answer (the version, or "never")."""
 
     def __init__(self, on_get, on_cancel, on_answer):
         super().__init__()
@@ -380,7 +381,8 @@ class GpuBanner(QFrame):
         texts.addWidget(self.head)
         texts.addWidget(self.sub)
         row.addLayout(texts, 1)
-        self.get_btn = QPushButton(f"Download ({gpu.DOWNLOAD_MB} MB)")
+        self.pack = gpu.WHISPER_PACK
+        self.get_btn = QPushButton("Download")
         self.later_btn, self.never_btn = QPushButton("Not now"), QPushButton("Don't ask again")
         self.cancel_btn, self.close_btn = QPushButton("Cancel"), QPushButton("Close")
         ui.primary(self.get_btn)
@@ -408,21 +410,36 @@ class GpuBanner(QFrame):
         self.bar.setVisible(bar)
         self.show()
 
-    def offer(self):
-        self.lay_out("Make listening faster with your NVIDIA card",
-                     "This computer has an NVIDIA graphics card. With NVIDIA's free cuBLAS library "
-                     f"({gpu.DOWNLOAD_MB} MB to download, {gpu.DISK_MB} MB on disk) the app finds the start "
-                     "and end of the service about 2 to 5 times faster. It is downloaded once and kept "
-                     "through updates. If the card ever fails, the app listens on the processor as before.",
-                     (self.get_btn, self.later_btn, self.never_btn))
+    def offer(self, pack=None):
+        self.pack = pack = pack or self.pack
+        self.get_btn.setText(f"Download ({pack.download_mb:,} MB)")
+        if pack is gpu.PARAKEET_PACK:
+            head = "Run Parakeet on your NVIDIA card"
+            model = parakeet.size_mb(["fp16"])
+            text = (f"This computer has an NVIDIA graphics card. With {pack.name} ({pack.download_mb:,} MB to "
+                    f"download, {pack.disk_mb:,} MB on disk) and Parakeet's model for the card (another "
+                    f"{model:,} MB) the app listens on the card instead of the processor. They are ")
+        else:
+            head = "Make listening faster with your NVIDIA card"
+            text = ("This computer has an NVIDIA graphics card. With NVIDIA's free cuBLAS library "
+                    f"({pack.download_mb} MB to download, {pack.disk_mb} MB on disk) the app finds the start "
+                    "and end of the service about 2 to 5 times faster. It is ")
+        self.lay_out(head, text + "downloaded once and kept through updates. If the card ever fails, the app "
+                     "listens on the processor as before.", (self.get_btn, self.later_btn, self.never_btn))
 
     def downloading(self, got=0, total=0):
         if not self.bar.isVisible():
-            self.lay_out("Downloading NVIDIA's cuBLAS ...", "", (self.cancel_btn,), bar=True)
+            self.lay_out(f"Downloading {self.pack.name} ...", "", (self.cancel_btn,), bar=True)
         self.bar.setRange(0, 1000 if total else 0)
         self.bar.setValue(int(got / total * 1000) if total else 0)
         self.sub.setVisible(bool(total))
         self.sub.setText(f"{got / 1e6:.0f} of {total / 1e6:.0f} MB" if total else "")
+
+    def getting_model(self):
+        """The pack is in place; now Parakeet's model for the card."""
+        self.lay_out("Downloading Parakeet's model for the card ...",
+                     f"About {parakeet.size_mb(['fp16']):,} MB. The app can be used meanwhile.", (), bar=True)
+        self.bar.setRange(0, 0)
 
     def say(self, head, sub="", again=False):
         """How it went. again: show Download (it failed and can be tried again)."""
@@ -904,7 +921,7 @@ class MainWindow(QWidget):
             self.history_page.reload()
         elif key == "settings":
             if self.settings_form is None:
-                self.settings_form = setup_wizard.SettingsForm(cfg, on_done=self.show_settings)
+                self.settings_form = setup_wizard.SettingsForm(cfg, on_done=self.settings_saved)
                 self.settings_holder.layout().addWidget(self.settings_form)
             if models:
                 self.settings_form.show_models()
@@ -918,6 +935,11 @@ class MainWindow(QWidget):
 
     def show_season(self):
         self.season_label.setText(f"{season_name(self.date.get())} season")
+
+    def settings_saved(self, cfg=None):
+        """After Save on the Settings page: the speech engine may be another one, with its own pack."""
+        self.show_settings(cfg)
+        self.check_gpu_offer()
 
     def show_settings(self, cfg=None):
         """Put the church's own words, name and look in the window (after setup or Settings)."""
@@ -1314,11 +1336,11 @@ class MainWindow(QWidget):
             cfg = builder.load_config()
         except (OSError, ValueError):
             return
-        if not gpu.supported() or gpu.installed():
+        if not gpu.supported() or self.gpu_getting:
             return
 
         def run():
-            self.q.put(("gpu-due", gpu.offer_due(cfg)))
+            self.q.put(("gpu-due", (gpu.offer_due(cfg), gpu.pack_for(cfg))))
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -1326,7 +1348,7 @@ class MainWindow(QWidget):
         """Not now (value: this version, asked again after the next update) or Don't ask again."""
         try:
             cfg = builder.load_config()
-            cfg["gpu_offer"] = value
+            cfg[self.gpu_banner.pack.offer_key] = value
             builder.save_config(cfg)
         except (OSError, ValueError):
             pass  # only asked again next time
@@ -1335,12 +1357,21 @@ class MainWindow(QWidget):
         if self.gpu_getting:
             return
         self.gpu_getting = state = {"stop": False}
+        pack = self.gpu_banner.pack
         self.gpu_banner.downloading()
 
         def run():
             try:
-                gpu.download(lambda got, total: self.q.put(("gpu-progress", (got, total))), lambda: state["stop"])
-                self.q.put(("gpu-done", ""))
+                gpu.download(lambda got, total: self.q.put(("gpu-progress", (got, total))), lambda: state["stop"],
+                             pack=pack)
+                failed = ""
+                if pack is gpu.PARAKEET_PACK:
+                    self.q.put(("gpu-model", ""))
+                    try:
+                        prelude.fetch_speech(builder.load_config())
+                    except Exception as e:  # noqa: BLE001  told to the person; the next search tries again
+                        failed = str(e)
+                self.q.put(("gpu-done", failed))
             except updates.Cancelled:
                 self.q.put(("gpu-failed", ""))
             except Exception as e:  # noqa: BLE001  told to the person
@@ -1356,20 +1387,35 @@ class MainWindow(QWidget):
     def gpu_told(self, kind, msg):
         banner = self.gpu_banner
         if kind == "gpu-due":
-            if msg and not self.gpu_getting:
-                banner.offer()
+            due, pack = msg
+            if self.gpu_getting:
+                return
+            if due:
+                banner.offer(pack)
+            elif banner.get_btn.isVisibleTo(banner) and banner.pack is not pack:
+                banner.hide()  # the other engine was chosen: its pack is not needed now
+        elif kind == "gpu-model":
+            banner.getting_model()
         elif kind == "gpu-progress":
             if self.gpu_getting:
                 banner.downloading(*msg)
         elif kind == "gpu-done":
             self.gpu_getting = None
+            if msg:
+                banner.say("Parakeet's model for the card could not be downloaded",
+                           f"NVIDIA's libraries are in place. The app tries the model again at the next search. {msg}")
+                return
+            if gpu.must_start_again(banner.pack):
+                banner.say("Start the app again to use the NVIDIA card",
+                           "The speech recognition was used before the download. Until then it runs on the processor.")
+                return
             banner.say("The NVIDIA card will be used",
                        "From the next search on, the start and end of the service are found on the graphics "
                        "card. Settings → Speech models can turn it off.")
         elif kind == "gpu-failed":
             self.gpu_getting = None
             if msg:
-                banner.say("NVIDIA's cuBLAS could not be downloaded", msg, again=True)
+                banner.say(f"{banner.pack.name} could not be downloaded", msg, again=True)
             else:
                 banner.offer()  # cancelled: the offer is back
 
@@ -1769,9 +1815,9 @@ def uitest():
         window.update_banner.offer(updates.release_info({"tag_name": "v9.9.9", "body": "## What's new\n- **More.**"}),
                                    theme == "dark")
         if theme == "dark":
-            window.gpu_banner.downloading(123_000_000, gpu.WHEEL_BYTES)
+            window.gpu_banner.downloading(123_000_000, 567_544_208)
         else:
-            window.gpu_banner.offer()
+            window.gpu_banner.offer(gpu.PARAKEET_PACK)
         window.result.show_result("Church Radio 2026-11-15.mp3", 3600.0, "Too long." if theme == "dark" else None)
         window.set_busy(True)  # (the Cancel button, and the light along the top line)
         drawn(window, "making")

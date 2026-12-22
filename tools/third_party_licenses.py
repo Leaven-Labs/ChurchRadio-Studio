@@ -95,7 +95,10 @@ def main(out_path):
              "ffmpeg (LGPL) is in the ffmpeg folder, with its own license and README.",
              "", QT_NOTE, "",
              "The Whisper speech models (base.en, small.en; converted by SYSTRAN for faster-whisper)",
-             "are MIT licensed and are downloaded on first use, not included in the installer.", ""]
+             "are MIT licensed and are downloaded on first use, not included in the installer.",
+             "The Parakeet speech model: Parakeet TDT 0.6B v2 by NVIDIA, CC-BY-4.0",
+             "(https://creativecommons.org/licenses/by/4.0/), converted to ONNX by istupakov and to MLX by",
+             "mlx-community; downloaded only when chosen, not included in the installer.", ""]
     lines.append("Packages: " + ", ".join(f"{d.metadata['Name']} {d.version} ({license_name(d)})"
                                          for _k, d in sorted(dists.items())))
     for _k, d in sorted(dists.items()):

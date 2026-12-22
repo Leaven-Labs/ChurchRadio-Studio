@@ -5,6 +5,8 @@ fixed folder per PC (``C:\\ProgramData\\ChurchRadio Studio\\models`` on Windows)
 ``models_folder`` in config.json overrides that. On first run the models are downloaded
 once (about 620 MB) and then loaded offline with no network call.
 """
+import collections
+import contextlib
 import glob
 import os
 import platform
@@ -77,6 +79,7 @@ MATCH_MIN = 0.85         # how close the heard words must be to the phrase (1.0 
 _models = {}
 _logged_models = set()
 _model_lock = threading.Lock()
+_download_locks = collections.defaultdict(threading.Lock)  # one for each kind of Parakeet's files
 
 
 def _norm(word):
@@ -422,8 +425,31 @@ def speech_threads():
     return max(1, min(physical_cores() or logical, logical - 1))
 
 
-_speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it chose ("cuda", "cpu" or None)
+_said = set()  # why the card is not used: each reason is logged once
+_speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it chose ("cuda", "mlx", "cpu" or None)
 _model_on = {}                     # model name -> "cuda" or "cpu"
+
+
+ENGINES = ("whisper", "parakeet")
+_engine = [ENGINES[0]]
+
+
+def set_speech(cfg):
+    """Take the speech recognition's settings from config.json: speech_engine ("whisper", the default,
+    or "parakeet") and speech_device. Called before each search, so a change in Settings counts at once."""
+    _engine[0] = engine_of(cfg)
+    set_speech_device(cfg.get("speech_device", "auto"))
+
+
+def engine_of(cfg):
+    """The engine these settings choose ("whisper" if the value is missing or unknown)."""
+    name = str(cfg.get("speech_engine") or "").strip().lower()
+    return name if name in ENGINES else ENGINES[0]
+
+
+def speech_engine():
+    """The engine the next model asked for belongs to."""
+    return _engine[0]
 
 
 def set_speech_device(setting="auto"):
@@ -433,15 +459,135 @@ def set_speech_device(setting="auto"):
     _speech_device[:] = [str(setting or "auto").lower(), None]
 
 
+def _mlx_wanted(cfg):
+    """True if Parakeet is to run with MLX (a Mac with macOS 15 or newer, and it has not failed)."""
+    if engine_of(cfg) != "parakeet" or str(cfg.get("speech_device", "auto")).lower() == "cpu":
+        return False
+    import parakeet
+    return parakeet.mlx_supported() and not parakeet._mlx_failed
+
+
 def _device():
     if _speech_device[1] is None:
         import gpu
-        _speech_device[1] = "cuda" if gpu.ready({"speech_device": _speech_device[0]}) else "cpu"
+        cfg = {"speech_engine": speech_engine(), "speech_device": _speech_device[0]}
+        _speech_device[1] = "mlx" if _mlx_wanted(cfg) else "cuda" if gpu.ready(cfg) else "cpu"
     return _speech_device[1]
 
 
+def engine_kinds(cfg):
+    """The kinds of Parakeet's files (parakeet.FILES) this computer needs. The processor's always:
+    it is what runs if anything else fails, also without internet."""
+    import gpu
+    card = gpu.supported() and gpu.wanted(cfg) and gpu.installed(gpu.PARAKEET_PACK)
+    return ["int8"] + (["fp16"] if card else []) + (["mlx"] if _mlx_wanted(cfg) else [])
+
+
+def speech_ready(cfg):
+    """True if the chosen engine's models are on this computer (nothing to download)."""
+    folder = _models_dir(cfg.get("models_folder", ""))
+    if engine_of(cfg) == "parakeet":
+        import parakeet
+        return all(parakeet.model_dir(folder, kind) for kind in engine_kinds(cfg))
+    return all(_model_ready(folder, name) for name in (MODEL_NAME, END_MODEL_NAME))
+
+
+def fetch_speech(cfg, log=None):
+    """Download what speech_ready misses. For Parakeet a build with Whisper can go on meanwhile."""
+    if engine_of(cfg) == "parakeet":
+        folder = _models_dir(cfg.get("models_folder", ""))
+        for kind in engine_kinds(cfg):
+            _parakeet_files(folder, kind, log)
+        return
+    set_speech(cfg)
+    for name in (MODEL_NAME, END_MODEL_NAME):
+        _get_model(cfg.get("models_folder", ""), name, log=log)
+
+
+@contextlib.contextmanager
+def _holding(lock):
+    """with lock, but Cancel ends the wait for it: another thread may be downloading for minutes."""
+    while not lock.acquire(timeout=0.3):
+        check_stop()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _parakeet_files(folder, kind, log=None):
+    """The folder with this kind of Parakeet's files, downloaded if they are not here."""
+    import parakeet
+    with _holding(_download_locks[kind]):
+        return parakeet.model_dir(folder, kind) or parakeet.download(folder, kind, log=log)
+
+
+def _parakeet_on(device, folder, log):
+    """(Parakeet on this device, its files), or (None, None) if it does not work there: "cuda" and
+    "mlx" are tried, "cpu" must work (its files are downloaded if they are not here)."""
+    import parakeet
+    if device == "cpu":
+        path = _parakeet_files(folder, "int8", log)
+        return parakeet.load_cpu(path, speech_threads()), path
+    import gpu
+    if device == "cuda" and gpu.must_start_again(gpu.PARAKEET_PACK):
+        return gpu.load_parakeet(None, log), None  # refused, with the reason: no download for nothing
+    kind = "fp16" if device == "cuda" else "mlx"
+    try:
+        path = _parakeet_files(folder, kind, log)
+    except parakeet.ParakeetError as e:
+        if log:
+            log(f"{e} The speech recognition runs on the CPU.")
+        return None, None
+    if device == "mlx":
+        return parakeet.load_mlx(path, log), path
+    return gpu.load_parakeet(path, log), path
+
+
+def _get_parakeet(models_folder="", log=None):
+    """Parakeet, ready to listen: one model for every search. Downloaded on first use. On the NVIDIA
+    card or the CPU, as _get_model does."""
+    import parakeet
+    key = "parakeet"
+    with _holding(_model_lock):
+        want = _device()
+        if want == "cpu" and _speech_device[0] == "nvidia":
+            _say_why_no_card(log)
+        if key in _models and _model_on.get(key, want) == want:
+            return _models[key]
+        folder = _models_dir(models_folder)
+        model, path = _parakeet_on(want, folder, log)
+        if model is None:  # until the settings are taken again (set_speech), or for good (gpu._failed)
+            want = _speech_device[1] = "cpu"
+            if key in _models and _model_on[key] == want:
+                return _models[key]
+            model, path = _parakeet_on(want, folder, log)
+        _models[key], _model_on[key] = model, want
+        if log:
+            on = {"cuda": "the NVIDIA card", "mlx": "the Mac's graphics processor",
+                  "cpu": f"the CPU, {speech_threads()} threads"}[want]
+            log(f"Model Parakeet: loaded from {path} (runs on {on})")
+        if want != "cpu":  # the processor's files too: a later build may need them, without internet
+            try:
+                _parakeet_files(folder, "int8", log)
+            except parakeet.ParakeetError as e:
+                if log:
+                    log(f"The files for the processor, used if the other way fails, are not here yet: {e}")
+    return model
+
+
+def _say_why_no_card(log):
+    """speech_device "nvidia": say once why the card is not used."""
+    import gpu
+    why = gpu.why_not({"speech_engine": speech_engine(), "speech_device": _speech_device[0]})
+    if why and log and why not in _said and why not in gpu._failed.values():  # a failure is logged already
+        _said.add(why)
+        log(f"The NVIDIA card is not used: {why}. The speech recognition runs on the CPU.")
+
+
 def _get_model(models_folder="", name=MODEL_NAME, log=None):
-    """Load a model, downloading only on first run.
+    """Load a model, downloading only on first run. With Parakeet chosen (set_speech) it is that one,
+    whatever the name; the rest of this is about the Whisper models.
 
     If the model files are already in the folder it is loaded straight from disk
     (no network); otherwise it is downloaded once to the fixed per-PC folder.
@@ -450,13 +596,17 @@ def _get_model(models_folder="", name=MODEL_NAME, log=None):
     ``log`` receives one line per model: where it was loaded from and what it runs on, or
     "downloading to <path> (first run only)".
     """
+    if speech_engine() == "parakeet":
+        return _get_parakeet(models_folder, log)
     folder = _models_dir(models_folder)
     path = _model_path(folder, name)  # existing model (no download) or None
     # Loaded again only if the device it is on is no longer the one chosen (the pack was downloaded,
     # the setting changed, the card failed). A model put into _models from outside is kept as it is.
     if name not in _models or (name in _model_on and _model_on[name] != (_device() if path else "cpu")):
-        with _model_lock:
+        with _holding(_model_lock):
             want = _device() if path else "cpu"  # a model being downloaded is loaded on the CPU
+            if want == "cpu" and _speech_device[0] == "nvidia":
+                _say_why_no_card(log)
             if name not in _models or (name in _model_on and _model_on[name] != want):
                 try:
                     from faster_whisper import WhisperModel

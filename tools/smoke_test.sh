@@ -10,7 +10,7 @@
 # VERSION     the version the app must report
 #
 # The same checks as the Windows job: --selftest twice (the models download once, then load from
-# disk), --uitest (every window is made once, off screen), then headless builds with --build: a broadcast is made, a second run finds nothing to do,
+# disk), --selftest parakeet (the other speech engine), --uitest (every window is made once, off screen), then headless builds with --build: a broadcast is made, a second run finds nothing to do,
 # a bad --date fails with exit code 1, and no lock is left behind.
 set -euo pipefail
 
@@ -34,11 +34,11 @@ limit() {
     ' "$@"
 }
 work=$(mktemp -d)
-# selftest N: run --selftest (up to 25 minutes: the first run downloads the models), show its
+# selftest N [ARG]: run --selftest [ARG] (up to 25 minutes: the first run downloads the models), show its
 # output as it comes, and put it in $out.
 selftest() {
     local log="$work/selftest-$1.log" code=0
-    limit 1500 "$PROGRAM" --selftest 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
+    limit 1500 "$PROGRAM" --selftest ${2:+"$2"} 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
     out=$(cat "$log")
     [ "$code" -ne 142 ] || fail "selftest run $1 did not finish in 25 minutes (it hangs)"
     [ "$code" -eq 0 ] || fail "selftest run $1 failed (exit $code)"
@@ -64,6 +64,11 @@ echo "=== Selftest run 2 (models already on disk) ==="
 selftest 2
 has "$out" "PRESENT before load" "run 2 would download the models again"
 grep -q "MISSING before load" <<<"$out" && fail "run 2 would download the models again"
+
+echo "=== Parakeet (--selftest parakeet: downloads its model once; on a Mac with MLX if the runner can) ==="
+selftest parakeet parakeet
+has "$out" "selftest: OK" "Parakeet does not work"
+has "$out" "selftest: Parakeet: runs on" "the app does not say what Parakeet ran on"
 
 echo "=== Window test (--uitest: every window is made once, off screen) ==="
 ui=$(limit 300 "$PROGRAM" --uitest 2>&1) || { echo "$ui"; fail "the windows could not be made (--uitest)"; }

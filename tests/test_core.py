@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["CHURCHRADIO_DATA_DIR"] = tempfile.mkdtemp(prefix="churchradio-test-data-")
 
 import audio  # noqa: E402
+import numpy as np  # noqa: E402
+import parakeet  # noqa: E402
 import paths  # noqa: E402
 import builder  # noqa: E402
 import catalog  # noqa: E402
@@ -1016,16 +1018,18 @@ class GpuPack(unittest.TestCase):
         with zipfile.ZipFile(self.wheel, "w") as z:
             for n, data in files.items():
                 z.writestr("nvidia/cublas/bin/" + n, data)
-            z.writestr(gpu.LICENSE[0], "NVIDIA license text")
+            z.writestr("nvidia.dist-info/License.txt", "NVIDIA license text")
         sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
         with open(self.wheel, "rb") as fh:
             wheel = fh.read()
         self.url = "file:" + urllib_request.pathname2url(self.wheel)
+        self.pack = gpu.Pack("NVIDIA's cuBLAS", "nvidia", "gpu_offer", 1, [gpu.Wheel(
+            self.url, len(wheel), sha(wheel), {n: ("nvidia/cublas/bin/" + n, len(d), sha(d))
+                                               for n, d in files.items()},
+            license=("nvidia.dist-info/License.txt", "NVIDIA License.txt"))])
         self.patches = [mock.patch.dict(os.environ, {"CHURCHRADIO_GPU_DIR": self.dir}),
-                        mock.patch.object(gpu, "WHEEL_SHA256", sha(wheel)),
-                        mock.patch.object(gpu, "WHEEL_BYTES", len(wheel)),
-                        mock.patch.object(gpu, "FILES", {n: ("nvidia/cublas/bin/" + n, len(d), sha(d))
-                                                         for n, d in files.items()}),
+                        mock.patch.object(gpu, "WHISPER_PACK", self.pack),
+                        mock.patch.dict(gpu._failed, clear=True),
                         mock.patch.object(gpu, "supported", return_value=True)]
         for p in self.patches:
             p.start()
@@ -1038,35 +1042,36 @@ class GpuPack(unittest.TestCase):
     def test_download_checks_and_puts_the_dlls_in_place(self):
         seen = []
         self.assertFalse(self.gpu.installed())
-        self.gpu.download(lambda got, total: seen.append((got, total)), url=self.url)
+        self.gpu.download(lambda got, total: seen.append((got, total)))
         self.assertTrue(self.gpu.installed())
         self.assertEqual(sorted(os.listdir(self.dir)), ["NVIDIA License.txt", "a.dll", "b.dll"])  # no wheel left
         self.assertFalse(os.path.exists(self.dir + ".part"))
         self.assertEqual(seen[-1][0], seen[-1][1])
 
     def test_a_changed_download_is_not_used(self):
-        with mock.patch.object(self.gpu, "WHEEL_SHA256", "0" * 64):
+        with mock.patch.object(self.pack.wheels[0], "sha256", "0" * 64):
             with self.assertRaises(self.gpu.GpuError):
-                self.gpu.download(url=self.url)
+                self.gpu.download()
         self.assertFalse(os.path.exists(self.dir))
         self.assertFalse(os.path.exists(self.dir + ".part"))
 
     def test_a_changed_dll_is_not_used(self):
-        files = dict(self.gpu.FILES)
+        files = dict(self.pack.wheels[0].files)
         files["b.dll"] = files["b.dll"][:2] + ("1" * 64,)
-        with mock.patch.object(self.gpu, "FILES", files):
+        with mock.patch.object(self.pack.wheels[0], "files", files):
             with self.assertRaises(self.gpu.GpuError):
-                self.gpu.download(url=self.url)
+                self.gpu.download()
         self.assertFalse(os.path.exists(self.dir))
 
     def test_only_the_pinned_address(self):
-        with self.assertRaises(self.gpu.GpuError):
-            self.gpu.download(url="https://example.com/" + self.gpu.WHEEL)
+        with mock.patch.object(self.pack.wheels[0], "url", "https://example.com/fake.whl"):
+            with self.assertRaises(self.gpu.GpuError):
+                self.gpu.download()
 
     def test_cancel_leaves_nothing(self):
         import updates
         with self.assertRaises(updates.Cancelled):
-            self.gpu.download(stopped=lambda: True, url=self.url)
+            self.gpu.download(stopped=lambda: True)
         self.assertFalse(os.path.exists(self.dir + ".part"))
 
     def test_offered_once_per_version_when_a_card_is_here(self):
@@ -1077,7 +1082,7 @@ class GpuPack(unittest.TestCase):
         self.assertFalse(due({"gpu_offer": paths.version()}, cards=1))
         self.assertFalse(due({"gpu_offer": "never"}, cards=1))
         self.assertFalse(due({"speech_device": "cpu"}, cards=1))
-        self.gpu.download(url=self.url)
+        self.gpu.download()
         self.assertFalse(due({}, cards=1))  # already here
 
     def test_the_card_failing_falls_back_to_the_cpu(self):
@@ -1109,6 +1114,805 @@ class GpuPack(unittest.TestCase):
         with mock.patch.object(self.gpu, "card_count", side_effect=AssertionError("asked")):
             self.assertEqual(prelude._device(), "cpu")
         prelude.set_speech_device("auto")
+
+
+class ParakeetPack(unittest.TestCase):
+    """The NVIDIA pack for Parakeet: GPU onnxruntime and CUDA 13, made up small here (no internet)."""
+    CFG = {"speech_engine": "parakeet"}
+
+    def setUp(self):
+        import gpu
+        self.gpu = gpu
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        ort = self.wheel("ort.whl", {
+            "onnxruntime/__init__.py": b"", "onnxruntime/capi/onnxruntime_providers_cuda.dll": b"cuda",
+            "onnxruntime/capi/onnxruntime_providers_tensorrt.dll": b"rt", "onnxruntime/LICENSE": b"MIT",
+            "ort.dist-info/METADATA": b"x"}, package="onnxruntime",
+            leave_out=("onnxruntime_providers_tensorrt.dll",))
+        blas = self.wheel("blas.whl", {"nvidia/cu13/bin/x86_64/cublas64_13.dll": b"blas", "nvidia/other.dll": b"no",
+                                       "blas.dist-info/licenses/LICENSE": b"NVIDIA"},
+                          files={"bin/cublas64_13.dll": ("nvidia/cu13/bin/x86_64/cublas64_13.dll", 4, None)},
+                          license=("blas.dist-info/licenses/LICENSE", "blas License.txt"))
+        self.pack = gpu.Pack("NVIDIA's libraries for Parakeet", "nvidia-parakeet", "gpu_offer_parakeet", 1,
+                             [ort, blas], cuda=13000)
+        self.real = gpu.PARAKEET_PACK
+        self.driver = mock.Mock(return_value=(1, 13010))
+        self.path = list(sys.path)
+        for p in (mock.patch.dict(os.environ, {"CHURCHRADIO_GPU_DIR": os.path.join(self.tmp, "nvidia")}),
+                  mock.patch.object(gpu, "PARAKEET_PACK", self.pack),
+                  mock.patch.dict(gpu._failed, clear=True), mock.patch.object(gpu, "driver", self.driver),
+                  mock.patch.object(gpu, "card_count", side_effect=AssertionError("ctranslate2 asked")),
+                  mock.patch.object(gpu, "supported", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(prelude.set_speech, {})
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), self.path))
+        self.dir = gpu.folder(self.pack)
+
+    def wheel(self, name, inside, **kw):
+        import gpu
+        import hashlib
+        import zipfile
+        path = os.path.join(self.tmp, name)
+        with zipfile.ZipFile(path, "w") as z:
+            for n, data in inside.items():
+                z.writestr(n, data)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return gpu.Wheel("file:" + urllib_request.pathname2url(path), len(data),
+                         hashlib.sha256(data).hexdigest(), **kw)
+
+    def files(self):
+        return sorted(os.path.relpath(os.path.join(d, f), self.dir).replace(os.sep, "/")
+                      for d, _s, fs in os.walk(self.dir) for f in fs)
+
+    def test_parakeet_pack_downloads_every_wheel(self):
+        seen = []
+        self.assertFalse(self.gpu.installed(self.pack))
+        self.gpu.download(lambda got, total: seen.append((got, total)), pack=self.pack)
+        total = sum(w.size for w in self.pack.wheels)
+        self.assertEqual(seen[-1], (total, total))
+        self.assertEqual([g for g, _t in seen], sorted(g for g, _t in seen))
+        self.assertEqual(self.files(), ["bin/cublas64_13.dll", "blas License.txt", "onnxruntime/LICENSE",
+                                        "onnxruntime/__init__.py",
+                                        "onnxruntime/capi/onnxruntime_providers_cuda.dll", "pack.json"])
+        self.assertTrue(self.gpu.installed(self.pack))
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+
+    def test_a_file_gone_or_another_version_is_not_installed(self):
+        self.gpu.download(pack=self.pack)
+        with mock.patch.object(self.pack.wheels[1], "sha256", "f" * 64):  # the app wants a newer pack
+            self.assertFalse(self.gpu.installed(self.pack))
+        os.remove(os.path.join(self.dir, "bin", "cublas64_13.dll"))
+        self.assertFalse(self.gpu.installed(self.pack))
+
+    def test_one_bad_wheel_leaves_nothing(self):
+        with mock.patch.object(self.pack.wheels[-1], "sha256", "0" * 64):
+            with self.assertRaisesRegex(self.gpu.GpuError, "checksum"):
+                self.gpu.download(pack=self.pack)
+        self.assertFalse(os.path.exists(self.dir))
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+
+    def test_the_packs_do_not_touch_each_other(self):
+        other = self.gpu.folder(self.gpu.WHISPER_PACK)
+        self.assertNotEqual(other, self.dir)
+        os.makedirs(other)
+        self.gpu.download(pack=self.pack)
+        self.gpu.remove(self.pack)
+        self.assertFalse(os.path.exists(self.dir))
+        self.assertTrue(os.path.exists(other))
+
+    def test_offer_is_for_the_chosen_engine(self):
+        self.assertIs(self.gpu.pack_for({}), self.gpu.WHISPER_PACK)
+        self.assertIs(self.gpu.pack_for(self.CFG), self.pack)
+        self.assertTrue(self.gpu.offer_due({**self.CFG, "gpu_offer": "never"}))  # that was about cuBLAS
+        self.assertFalse(self.gpu.offer_due({**self.CFG, "gpu_offer_parakeet": "never"}))
+        self.driver.return_value = (0, 0)
+        self.assertFalse(self.gpu.offer_due(self.CFG))
+
+    def test_old_driver_is_not_offered_the_parakeet_pack(self):
+        self.gpu.download(pack=self.pack)
+        self.driver.return_value = (1, 12080)
+        self.assertFalse(self.gpu.ready(self.CFG))
+        self.assertIn("update the NVIDIA driver", self.gpu.why_not(self.CFG))
+        self.driver.return_value = (1, 13000)
+        self.assertTrue(self.gpu.ready(self.CFG))
+        self.gpu.remove(self.pack)
+        self.assertTrue(self.gpu.offer_due(self.CFG))
+        self.driver.return_value = (1, 12080)
+        self.assertFalse(self.gpu.offer_due(self.CFG))
+
+    def test_card_not_used_over_the_other_engine(self):
+        self.gpu.download(pack=self.pack)
+        for loaded in ("ctranslate2", "onnxruntime"):
+            clean = {k: None for k in ("onnx_asr",)}  # importing it would fail
+            with self.subTest(loaded=loaded), mock.patch.dict(sys.modules, clean):
+                for name in ("ctranslate2", "onnxruntime"):
+                    sys.modules.pop(name, None)
+                sys.modules[loaded] = types.ModuleType(loaded)
+                self.gpu._failed.clear()
+                lines = []
+                self.assertIsNone(self.gpu.load_parakeet("/p", lines.append))
+                self.assertEqual(len(lines), 1)
+                self.assertIn("start the app again", lines[0])
+                self.assertEqual(sys.path, self.path)
+                self.assertFalse(self.gpu.ready(self.CFG))  # not tried again in this run
+
+    def fake_ort(self):
+        """A pack whose onnxruntime can be imported, and onnx_asr that gives a model on `providers`."""
+        self.gpu.download(pack=self.pack)
+        model = mock.MagicMock()
+        model.with_timestamps.return_value = model
+        model.recognize.return_value = types.SimpleNamespace(tokens=[" Go"], timestamps=[0.1],
+                                                             end_timestamps=[0.2], logprobs=[0.0])
+        asr = types.ModuleType("onnx_asr")
+        asr.load_model = mock.Mock(return_value=model)
+        p = mock.patch.dict(sys.modules, {"onnx_asr": asr})
+        p.start()
+        self.addCleanup(p.stop)
+        for name in [n for n in sys.modules if n.split(".")[0] in ("onnxruntime", "ctranslate2")]:
+            del sys.modules[name]
+        with open(os.path.join(self.dir, "onnxruntime", "__init__.py"), "w") as f:
+            f.write("preloaded = []\ndef preload_dlls(directory=None): preloaded.append(directory)\n"
+                    "class SessionOptions: pass\n")
+        return model, asr
+
+    def test_the_card_runs_the_onnxruntime_of_the_pack(self):
+        model, asr = self.fake_ort()
+        model.asr._encoder.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        with mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}):
+            got = self.gpu.load_parakeet("/fp16")
+            self.assertIn(os.path.join(self.dir, "bin"), os.environ["PATH"])
+        self.assertIsInstance(got, parakeet.Listener)
+        self.assertTrue(sys.modules["onnxruntime"].__file__.startswith(self.dir))
+        self.assertEqual(sys.modules["onnxruntime"].preloaded, [os.path.join(self.dir, "bin")])
+        self.assertEqual(asr.load_model.call_args.kwargs["quantization"], "fp16")
+        self.assertEqual(asr.load_model.call_args.kwargs["providers"], ["CUDAExecutionProvider"])
+        self.assertEqual(len(model.recognize.call_args.args[0]), 16000)  # tried on a second of silence
+
+    def test_onnxruntime_falling_back_silently_is_noticed(self):
+        model, _asr = self.fake_ort()
+        model.asr._encoder.get_providers.return_value = ["CPUExecutionProvider"]
+        lines = []
+        self.assertIsNone(self.gpu.load_parakeet("/fp16", lines.append))
+        self.assertIn("could not be used", lines[0])
+        self.assertIn("onnxruntime", sys.modules)  # kept: the processor's model runs on it now
+
+    def test_a_pack_that_cannot_be_imported_makes_way_for_the_bundled_one(self):
+        self.fake_ort()
+        with open(os.path.join(self.dir, "onnxruntime", "__init__.py"), "w") as f:
+            f.write("raise ImportError('a DLL is missing')")
+        self.assertIsNone(self.gpu.load_parakeet("/fp16"))
+        self.assertEqual(sys.path, self.path)
+        import onnxruntime
+        self.assertFalse(onnxruntime.__file__.startswith(self.dir))
+
+    def with_models(self, load=None):
+        """prelude with the pack in place and made-up models; returns the processor's load."""
+        self.gpu.download(pack=self.pack)
+        cpu = mock.Mock(return_value="on the processor")
+        for p in (mock.patch.object(prelude, "_models_dir", return_value=self.tmp),
+                  mock.patch.object(parakeet, "model_dir", side_effect=lambda f, k: os.path.join(f, k)),
+                  mock.patch.object(parakeet, "load_cpu", cpu),
+                  mock.patch.object(self.gpu, "load_parakeet", load), mock.patch.object(prelude, "_said", set()),
+                  mock.patch.dict(prelude._models, clear=True), mock.patch.dict(prelude._model_on, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        return cpu
+
+    def test_the_card_is_used_when_it_works(self):
+        load = mock.Mock(return_value="on the card")
+        cpu = self.with_models(load)
+        prelude.set_speech(self.CFG)
+        lines = []
+        self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "on the card")
+        prelude.set_speech(self.CFG)
+        self.assertEqual(prelude._get_model("", "small.en", log=lines.append), "on the card")
+        load.assert_called_once()
+        self.assertEqual(load.call_args.args[0], os.path.join(self.tmp, "fp16"))
+        cpu.assert_not_called()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("(runs on the NVIDIA card)", lines[0])
+
+    def test_parakeet_card_fails_then_processor(self):
+        def fails(path, log=None):
+            self.gpu._failed["nvidia-parakeet"] = "no memory"
+        load = mock.Mock(side_effect=fails)
+        cpu = self.with_models(load)
+        for _ in range(2):
+            prelude.set_speech(self.CFG)
+            self.assertEqual(prelude._get_model("", "base.en"), "on the processor")
+        load.assert_called_once()
+        cpu.assert_called_once()
+        self.assertEqual(cpu.call_args.args[0], os.path.join(self.tmp, "int8"))
+
+    def test_no_internet_for_the_cards_model_means_the_processor(self):
+        load = mock.Mock()
+        self.with_models(load)
+        parakeet.model_dir.side_effect = lambda f, k: os.path.join(f, k) if k == "int8" else None
+        prelude.set_speech(self.CFG)
+        lines = []
+        with mock.patch.object(parakeet, "download", side_effect=parakeet.ParakeetError("no internet")):
+            self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "on the processor")
+        load.assert_not_called()
+        self.assertIn("no internet", lines[0])
+
+    def test_the_files_needed(self):
+        self.assertEqual(prelude.engine_kinds(self.CFG), ["int8"])
+        self.gpu.download(pack=self.pack)
+        self.assertEqual(prelude.engine_kinds(self.CFG), ["int8", "fp16"])
+        self.assertEqual(prelude.engine_kinds({**self.CFG, "speech_device": "cpu"}), ["int8"])
+
+    def test_nvidia_setting_says_why(self):
+        self.with_models(mock.Mock())
+        self.gpu.remove(self.pack)
+        for device, told in (("auto", 0), ("nvidia", 1)):
+            prelude._models.clear()
+            lines = []
+            for _ in range(2):
+                prelude.set_speech({**self.CFG, "speech_device": device})
+                self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "on the processor")
+            self.assertEqual(sum("NVIDIA card is not used" in l for l in lines), told, lines)
+
+    def test_whisper_is_not_put_on_the_card_after_parakeet(self):
+        """The other way round: the pack's CUDA 13 libraries are in this run of the app already."""
+        model, _asr = self.fake_ort()
+        model.asr._encoder.get_providers.return_value = ["CUDAExecutionProvider"]
+        self.assertTrue(self.gpu.load_parakeet("/fp16"))
+        lines = []
+        with mock.patch.dict(sys.modules, {"faster_whisper": None}):
+            self.assertIsNone(self.gpu.load("/whisper", lines.append))
+        self.assertIn("start the app again", lines[0])
+
+    def test_nvidia_setting_says_why_for_whisper_too(self):
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = mock.Mock()
+        self.with_models(mock.Mock())
+        prelude.set_speech({"speech_device": "nvidia"})
+        lines = []
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake}), \
+                mock.patch.object(self.gpu, "installed", return_value=False), \
+                mock.patch.object(prelude, "_model_path", return_value=self.tmp):
+            prelude._get_model("", "base.en", log=lines.append)
+            prelude._get_model("", "small.en", log=lines.append)
+        self.assertEqual(sum("NVIDIA card is not used" in l for l in lines), 1, lines)
+
+    def test_the_real_pack(self):
+        pack = self.real
+        self.assertEqual(pack.download_mb, 1168)
+        self.assertEqual(len(pack.wheels), 6)
+        for w in pack.wheels:
+            self.assertTrue(w.url.startswith("https://files.pythonhosted.org/packages/"))
+            self.assertRegex(w.sha256, "^[0-9a-f]{64}$")
+        with open(os.path.join(os.path.dirname(self.gpu.__file__), "requirements.txt"), encoding="utf-8") as f:
+            ort = next(l.strip() for l in f if l.startswith("onnxruntime=="))
+        self.assertIn("onnxruntime_gpu-" + ort.split("==")[1] + "-cp312", pack.wheels[0].url)  # must move together
+
+
+class Parakeet(unittest.TestCase):
+    """The second speech engine (parakeet.py): its results look like faster-whisper's."""
+
+    def test_tokens_become_words(self):
+        w = parakeet.words_from_tokens([(" Good", 1.0, 1.2, 0.9), (" mor", 1.3, 1.4, 0.8),
+                                        ("ning", 1.4, 1.6, 0.6), (",", 1.6, 1.6, 0.99)])
+        self.assertEqual([(x.word, x.start, x.end, x.probability) for x in w],
+                         [("Good", 1.0, 1.2, 0.9), ("morning,", 1.3, 1.6, 0.6)])  # the least sure part counts
+        self.assertEqual(parakeet.words_from_tokens([]), [])
+        self.assertEqual(parakeet.words_from_tokens([("\u2581Go", 0, 1, 1.0)])[0].word, "Go")
+
+    def test_long_audio_is_heard_piece_by_piece_and_no_word_twice(self):
+        calls = []
+
+        def hear(piece):  # one word a second, named by its second in the whole recording
+            at = int(piece[0])
+            calls.append(at)
+            return [(f" w{at + i}", float(i), i + 0.5, 1.0) for i in range(len(piece) // 16000)]
+
+        audio = np.repeat(np.arange(70, dtype=np.float32), 16000)
+        segs, info = parakeet.Listener(hear).transcribe(audio, language="en", beam_size=5)
+        self.assertIsNone(info)
+        self.assertEqual(calls, [])           # nothing is heard before it is asked for
+        first = next(segs)
+        self.assertEqual(calls, [0])          # an early stop hears no more
+        words = first.words + [w for s in segs for w in s.words]
+        self.assertEqual([w.word for w in words], [f"w{i}" for i in range(70)])
+        self.assertEqual(words[40].start, 40.0)
+
+    def test_short_or_wordless_audio(self):
+        hear = mock.Mock(return_value=[])
+        self.assertEqual(list(parakeet.Listener(hear).transcribe(np.zeros(100, np.float32))[0]), [])
+        hear.assert_not_called()
+        segs = list(parakeet.Listener(hear).transcribe(np.zeros(16000, np.float32))[0])
+        self.assertEqual([w for s in segs for w in s.words], [])
+
+    def test_a_piece_heard_as_empty_is_heard_again(self):
+        """Now and then the model gives nothing for 30 s of clear speech; a little silence before it helps."""
+        got = []
+
+        def hear(piece):
+            got.append(piece)
+            return [(" peace", 1.0, 1.4, 0.9), (" yes", 0.1, 0.5, 0.9)] if len(got) == 2 else []
+        audio = np.ones(int(5 * 16000), np.float32)
+        words = [w for s in parakeet.Listener(hear).transcribe(audio)[0] for w in s.words]
+        self.assertEqual([len(p) for p in got], [80000, 84800])
+        self.assertEqual(got[1][:4800].any(), False)
+        self.assertEqual([(w.word, round(w.start, 2), round(w.end, 2)) for w in words],
+                         [("peace", 0.7, 1.1), ("yes", 0.0, 0.2)])
+        got.clear()
+        list(parakeet.Listener(lambda p: got.append(p) or []).transcribe(np.zeros(80000, np.float32))[0])
+        self.assertEqual(len(got), 1)  # silence is not heard twice
+
+    # ---- the model files ----
+    def tiny(self, contents):
+        """FILES with two tiny kinds; returns (folder, a snapshot_download that writes `contents`)."""
+        import hashlib
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        good = {"config.json": b"{}", "encoder.onnx": b"model"}
+        files = {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in good.items()}
+        patch = mock.patch.dict(parakeet.FILES, {"int8": ("org/para", "rev1", files)}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def snapshot(repo, revision, cache_dir, allow_patterns, tqdm_class=None):  # like the real one: a file there is kept
+            d = os.path.join(cache_dir, "models--org--para", "snapshots", "rev1")
+            os.makedirs(d, exist_ok=True)
+            for name in allow_patterns:
+                if name in contents and not os.path.exists(os.path.join(d, name)):
+                    with open(os.path.join(d, name), "wb") as f:
+                        f.write(contents[name])
+            return d
+        return tmp.name, snapshot, good
+
+    def test_model_dir_needs_every_file_in_full(self):
+        folder, snapshot, good = self.tiny({"config.json": b"{}", "encoder.onnx": b"mode"})
+        self.assertIsNone(parakeet.model_dir(folder, "int8"))
+        d = snapshot("org/para", "rev1", folder, list(good))
+        self.assertIsNone(parakeet.model_dir(folder, "int8"))  # one byte short
+        with open(os.path.join(d, "encoder.onnx"), "wb") as f:
+            f.write(b"model")
+        self.assertEqual(parakeet.model_dir(folder, "int8"), d)
+
+    def test_download_is_pinned(self):
+        folder, snapshot, good = self.tiny({"config.json": b"{}", "encoder.onnx": b"model"})
+        lines = []
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=snapshot) as get:
+            d = parakeet.download(folder, "int8", log=lines.append)
+        get.assert_called_once_with("org/para", revision="rev1", cache_dir=folder, allow_patterns=list(good),
+                                    tqdm_class=mock.ANY)
+        self.assertEqual(d, parakeet.model_dir(folder, "int8"))
+        self.assertIn("downloading", lines[0])
+
+    def test_download_in_a_program_without_a_console(self):
+        """The installed Windows program has no stdout and stderr: a progress bar would fail there."""
+        folder, snapshot, _good = self.tiny({"config.json": b"{}", "encoder.onnx": b"model"})
+
+        def with_a_bar(*args, tqdm_class, **kw):
+            for _ in tqdm_class(range(2)):
+                pass
+            return snapshot(*args, tqdm_class=tqdm_class, **kw)
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=with_a_bar), \
+                mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            d = parakeet.download(folder, "int8")
+        self.assertTrue(d)
+
+    def test_download_checks_the_files(self):
+        folder, snapshot, _good = self.tiny({"config.json": b"{}", "encoder.onnx": b"wrong"})
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=snapshot):
+            with self.assertRaisesRegex(parakeet.ParakeetError, "checksum"):
+                parakeet.download(folder, "int8")
+        self.assertIsNone(parakeet.model_dir(folder, "int8"))
+
+    def test_a_half_file_is_downloaded_again(self):
+        folder, broken, good = self.tiny({"config.json": b"{}", "encoder.onnx": b"mo"})
+        broken("org/para", "rev1", folder, list(good))
+        _f, whole, _g = self.tiny({"config.json": b"{}", "encoder.onnx": b"model"})
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=whole):
+            self.assertTrue(parakeet.download(folder, "int8"))
+
+    def test_download_without_internet_is_said_plainly(self):
+        folder, snapshot, _good = self.tiny({"config.json": b"{}"})  # part of it was here already
+        for fails in (OSError("no route"), snapshot):  # the hub may also give the part that is on disk
+            with self.subTest(fails=fails), mock.patch("huggingface_hub.snapshot_download", side_effect=fails):
+                with self.assertRaisesRegex(parakeet.ParakeetError, "Could not download Parakeet.*internet"):
+                    parakeet.download(folder, "int8")
+
+    def test_size(self):
+        self.assertEqual(parakeet.size_mb(["int8"]), 646)
+        self.assertEqual(parakeet.size_mb(["int8", "fp16"]), 2075)  # the shared files count once
+        self.assertEqual(parakeet.size_mb(["int8", "mlx"]), 3118)
+
+    def test_the_processor_model(self):
+        """onnx-asr's results (natural logarithms, no probabilities) become words."""
+        result = types.SimpleNamespace(tokens=[" Go", " in", " pea", "ce"], timestamps=[1.0, 1.2, 1.4, 1.6],
+                                       end_timestamps=[1.1, 1.3, 1.6, 1.8], logprobs=[0.0, 0.0, 0.0, -0.6931472])
+        fake = types.ModuleType("onnx_asr")
+        fake.load_model = mock.MagicMock()
+        fake.load_model.return_value.with_timestamps.return_value.recognize.return_value = result
+        with mock.patch.dict(sys.modules, {"onnx_asr": fake}):
+            segs = list(parakeet.load_cpu("/p", 3).transcribe(np.zeros(16000, np.float32))[0])
+        self.assertEqual([w.word for w in segs[0].words], ["Go", "in", "peace"])
+        self.assertAlmostEqual(segs[0].words[2].probability, 0.5, places=5)
+        _a, kw = fake.load_model.call_args
+        self.assertEqual((kw["quantization"], kw["providers"]), ("int8", ["CPUExecutionProvider"]))
+        self.assertEqual(kw["sess_options"].intra_op_num_threads, 3)
+
+    # ---- MLX (Mac) ----
+    def mac(self, version="15.0", machine="arm64", system="Darwin"):
+        for name, value in (("system", system), ("machine", machine), ("mac_ver", (version, ("",) * 3, machine))):
+            p = mock.patch.object(parakeet.platform, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_mlx_only_on_macos_15_with_apple_silicon(self):
+        for system, machine, version, want in (("Darwin", "arm64", "15.0", True), ("Darwin", "arm64", "26.1", True),
+                                               ("Darwin", "arm64", "14.7", False), ("Darwin", "x86_64", "15.0", False),
+                                               ("Windows", "AMD64", "", False), ("Linux", "aarch64", "", False)):
+            with self.subTest(system=system, version=version):
+                self.mac(version, machine, system)
+                self.assertIs(parakeet.mlx_supported(), want)
+
+    def fake_mlx(self, metal=True):
+        """mlx and parakeet_mlx made up; returns the model that from_pretrained gives."""
+        mx = types.ModuleType("mlx.core")
+        mx.metal = types.SimpleNamespace(is_available=lambda: metal)
+        mx.array = lambda a: a
+        mlx = types.ModuleType("mlx")
+        mlx.core = mx
+        pm, sound = types.ModuleType("parakeet_mlx"), types.ModuleType("parakeet_mlx.audio")
+        sound.get_logmel = lambda x, args: self.assertEqual(x.dtype, np.float32)  # it only works with that
+        token = lambda t, a, b, c: types.SimpleNamespace(text=t, start=a, end=b, duration=b - a, confidence=c)  # noqa: E731
+        model = mock.MagicMock()
+        model.generate.return_value = [types.SimpleNamespace(tokens=[token(" in", 1.0, 1.2, 0.9),
+                                                                     token(" peace", 1.2, 1.8, 0.7)])]
+        pm.from_pretrained = mock.Mock(return_value=model)
+        p = mock.patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mx, "parakeet_mlx": pm, "parakeet_mlx.audio": sound})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(parakeet._mlx_failed.clear)
+        return model, pm
+
+    def test_mlx_words(self):
+        model, pm = self.fake_mlx()
+        segs = list(parakeet.load_mlx("/m").transcribe(np.zeros(16000, np.float32))[0])
+        self.assertEqual(segs[0].words, [("in", 1.0, 1.2, 0.9), ("peace", 1.2, 1.8, 0.7)])
+        pm.from_pretrained.assert_called_once_with("/m")
+        model.transcribe.assert_not_called()  # it looks for ffmpeg on PATH
+
+    def test_mlx_stays_in_one_thread(self):
+        """The app searches in a new thread for each build; MLX wants the thread it was loaded in."""
+        import threading
+        model, pm = self.fake_mlx()
+        seen, words = [], model.generate.return_value
+        pm.from_pretrained.side_effect = lambda path: seen.append(threading.get_ident()) or model
+        model.generate.side_effect = lambda mel: seen.append(threading.get_ident()) or words
+        listener = parakeet.load_mlx("/m")
+        t = threading.Thread(target=lambda: list(listener.transcribe(np.zeros(16000, np.float32))[0]))
+        t.start()
+        t.join()
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(set(seen)), 1)
+
+    def test_mlx_is_put_away_at_the_end_of_the_program(self):
+        import threading
+        # Without this MLX ends the program with an abort, and a finished --build looks failed.
+        model, _pm = self.fake_mlx()
+        seen = []
+        generate = model.generate
+        model.generate = lambda mel: (seen.append(threading.get_ident()), generate(mel))[1]
+        sys.modules["mlx.core"].clear_streams = lambda: seen.append(("cleared", threading.get_ident()))
+        with mock.patch.object(parakeet.atexit, "register") as at_exit:
+            parakeet.load_mlx("/m")
+        at_exit.call_args.args[0](*at_exit.call_args.args[1:])
+        self.assertEqual(seen[-1], ("cleared", seen[0]))  # in the thread that did the work
+
+    def test_mlx_failing_is_logged_once(self):
+        model, _pm = self.fake_mlx()
+        model.generate.side_effect = RuntimeError("no memory")  # the second of silence fails
+        lines = []
+        self.assertIsNone(parakeet.load_mlx("/m", lines.append))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("no memory", lines[0])
+
+    def test_no_metal_no_mlx(self):
+        _model, pm = self.fake_mlx(metal=False)
+        self.assertIsNone(parakeet.load_mlx("/m"))
+        pm.from_pretrained.assert_not_called()
+
+
+class SpeechEngine(unittest.TestCase):
+    """speech_engine in config.json: Whisper or Parakeet behind prelude._get_model."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.whisper = object()
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = mock.Mock(return_value=self.whisper)
+        self.listener = parakeet.Listener(lambda piece: [])
+        self.load_cpu = mock.Mock(return_value=self.listener)
+        for p in (mock.patch.dict(sys.modules, {"faster_whisper": fake}),
+                  mock.patch.object(prelude, "_models_dir", return_value=self.tmp),
+                  mock.patch.object(prelude, "_model_path", return_value=self.tmp),
+                  mock.patch.object(parakeet, "model_dir", side_effect=lambda f, k: os.path.join(f, k)),
+                  mock.patch.object(parakeet, "load_cpu", self.load_cpu),
+                  mock.patch.dict(prelude._models, clear=True), mock.patch.dict(prelude._model_on, clear=True),
+                  mock.patch.object(prelude, "_logged_models", set())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(prelude.set_speech, {})
+
+    def test_parakeet_is_one_model_for_both_searches(self):
+        prelude.set_speech({"speech_engine": "parakeet"})
+        lines = []
+        with mock.patch.dict(sys.modules, {"faster_whisper": None, "ctranslate2": None}):  # importing them fails
+            a = prelude._get_model("", "base.en", log=lines.append)
+            b = prelude._get_model("", "small.en", log=lines.append)
+        self.assertIs(a, self.listener)
+        self.assertIs(b, a)
+        self.load_cpu.assert_called_once_with(os.path.join(self.tmp, "int8"), prelude.speech_threads())
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^Model Parakeet: loaded from .* \(runs on the CPU, \d+ threads\)$")
+
+    def test_switching_the_engine_takes_effect_at_the_next_search(self):
+        for engine, want in (("whisper", self.whisper), ("parakeet", self.listener), ("whisper", self.whisper)):
+            prelude.set_speech({"speech_engine": engine})
+            self.assertIs(prelude._get_model("", "base.en"), want)
+
+    def test_unknown_engine_is_whisper(self):
+        for cfg in ({}, {"speech_engine": "x"}, {"speech_engine": None}):
+            prelude.set_speech(cfg)
+            self.assertEqual(prelude.speech_engine(), "whisper")
+        prelude.set_speech({"speech_engine": "Parakeet"})
+        self.assertEqual(prelude.speech_engine(), "parakeet")
+
+    def test_cut_settings_with_whisper_are_unchanged(self):
+        cfg = {"end_phrase": "in peace", "speech_device": "auto"}
+        before = json.dumps(["Auto", True, {"end_phrase": "in peace"}], sort_keys=True)  # as 1.7.0 saved it
+        self.assertEqual(builder.cut_settings(cfg, "Auto", True), before)
+        self.assertEqual(builder.cut_settings({**cfg, "speech_engine": "whisper"}, "Auto", True), before)
+        para = builder.cut_settings({**cfg, "speech_engine": "parakeet"}, "Auto", True)
+        self.assertNotEqual(para, before)
+        self.assertEqual(builder.cut_settings({**cfg, "speech_engine": "parakeet", "speech_device": "cpu"},
+                                              "Auto", True), para)
+
+    def test_find_end_with_parakeet(self):
+        said = [(" Go", 10.0, 10.2, 1.0), (" in", 10.2, 10.4, 1.0), (" peace.", 10.4, 10.8, 1.0),
+                (" Thanks", 12.0, 12.3, 1.0), (" be", 12.3, 12.4, 1.0), (" to", 12.4, 12.5, 1.0),
+                (" God.", 12.5, 13.0, 1.0)]
+        self.load_cpu.return_value = parakeet.Listener(lambda piece: said)
+        prelude.set_speech({"speech_engine": "parakeet"})
+        with mock.patch.object(prelude, "_read_audio", return_value=np.zeros(20 * 16000, np.float32)):
+            _found, end, _note = prelude.find_end("x.wav", 20.0)
+        self.assertAlmostEqual(end, 13.5)
+
+    def files_on_disk(self, have, fails=()):
+        """parakeet.model_dir and download with only the kinds in `have` on disk; returns what is fetched."""
+        have, fetched = set(have), []
+        parakeet.model_dir.side_effect = lambda f, k: os.path.join(f, k) if k in have else None
+
+        def download(folder, kind, log=None):
+            fetched.append(kind)
+            if kind in fails:
+                raise parakeet.ParakeetError(f"no {kind}")
+            have.add(kind)
+            return os.path.join(folder, kind)
+        p = mock.patch.object(parakeet, "download", side_effect=download)
+        p.start()
+        self.addCleanup(p.stop)
+        return fetched
+
+    def test_the_processors_model_is_fetched_too(self):
+        """It is what a later build without internet needs if MLX or the card fails."""
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True), \
+                mock.patch.object(parakeet, "load_mlx", return_value="with mlx"):
+            fetched = self.files_on_disk([])
+            prelude.set_speech({"speech_engine": "parakeet"})
+            self.assertEqual(prelude._get_model(), "with mlx")
+            self.assertEqual(sorted(fetched), ["int8", "mlx"])
+            prelude._models.clear()
+            fetched, lines = self.files_on_disk(["mlx"], fails=["int8"]), []
+            self.assertEqual(prelude._get_model(log=lines.append), "with mlx")  # only told
+            self.assertTrue([x for x in lines if "no int8" in x], lines)
+
+    def test_a_download_does_not_hold_up_whisper(self):
+        import threading
+        go, started = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        parakeet.model_dir.side_effect = lambda f, k: None
+        with mock.patch.object(parakeet, "download", side_effect=lambda *a, **k: (started.set(), go.wait(10))):
+            t = threading.Thread(target=prelude.fetch_speech, args=({"speech_engine": "parakeet"},), daemon=True)
+            t.start()
+            self.assertTrue(started.wait(5))
+            self.assertEqual(prelude.speech_engine(), "whisper")  # a download changes nothing for a build
+            got = []
+            b = threading.Thread(target=lambda: got.append(prelude._get_model("", "base.en")), daemon=True)
+            b.start()
+            b.join(3)
+            self.assertEqual(got, [self.whisper])
+
+            # A build with Parakeet needs those files: it waits, but Cancel ends the wait.
+            prelude.set_speech({"speech_engine": "parakeet"})
+            stopper = audio.Stopper()
+
+            def build():
+                try:
+                    with audio.stoppable(stopper):
+                        prelude._get_model()
+                except audio.Stopped:
+                    got.append("stopped")
+            b = threading.Thread(target=build, daemon=True)
+            b.start()
+            time.sleep(0.2)
+            stopper.stop()
+            b.join(3)
+            self.assertEqual(got[-1], "stopped")
+            go.set()
+            t.join(5)
+
+    def test_no_model_for_a_card_that_cannot_be_used_now(self):
+        import gpu
+        fetched = self.files_on_disk(["int8"])
+        with mock.patch.object(prelude, "_device", return_value="cuda"), \
+                mock.patch.object(gpu, "must_start_again", return_value=True), mock.patch.dict(gpu._failed, clear=True):
+            prelude.set_speech({"speech_engine": "parakeet"})
+            lines = []
+            self.assertIs(prelude._get_model(log=lines.append), self.listener)
+        self.assertEqual(fetched, [])
+        self.assertIn("start the app again", " ".join(lines).lower())
+
+    def test_the_files_that_are_missing_are_fetched(self):
+        cfg = {"speech_engine": "parakeet"}
+        parakeet.model_dir.side_effect = lambda f, k: None
+        self.assertFalse(prelude.speech_ready(cfg))
+        with mock.patch.object(parakeet, "download") as get:
+            prelude.fetch_speech(cfg)
+        self.assertEqual([c.args[:2] for c in get.call_args_list], [(self.tmp, "int8")])
+        parakeet.model_dir.side_effect = lambda f, k: f
+        self.assertTrue(prelude.speech_ready(cfg))
+
+    def test_whisper_files_are_fetched_as_before(self):
+        self.assertTrue(prelude.speech_ready({}))
+        with mock.patch.object(prelude, "_model_path", return_value=None):
+            self.assertFalse(prelude.speech_ready({}))
+        with mock.patch.object(prelude, "_get_model") as get:
+            prelude.fetch_speech({"models_folder": "m"})
+        self.assertEqual([c.args[:2] for c in get.call_args_list], [("m", "base.en"), ("m", "small.en")])
+
+    def test_adding_songs_uses_the_engine_of_the_settings(self):
+        if add_songs is None:
+            self.skipTest("PySide6 not installed")
+        used = []
+        window = types.SimpleNamespace(items=["a.mp3"], stop=False, q=mock.Mock(), rows={}, keep=False,
+                                       models_folder="", min_words=6, get_edges=None, check_pd=False)
+        with mock.patch.object(builder, "load_config", return_value={"speech_engine": "parakeet"}), \
+                mock.patch.object(add_songs, "analyse", side_effect=lambda *a, **k: used.append(
+                    prelude.speech_engine()) or {}):
+            add_songs.SongReview.work(window)
+        self.assertEqual(used, ["parakeet"])
+
+    def test_a_new_mac_listens_with_mlx(self):
+        prelude.set_speech({"speech_engine": "parakeet"})
+        lines = []
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True), \
+                mock.patch.object(parakeet, "load_mlx", return_value="with mlx") as load:
+            self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "with mlx")
+            prelude.set_speech({"speech_engine": "parakeet"})
+            prelude._get_model("", "small.en", log=lines.append)
+        self.assertEqual(load.call_args.args[0], os.path.join(self.tmp, "mlx"))
+        load.assert_called_once()
+        self.load_cpu.assert_not_called()
+        self.assertIn("(runs on the Mac's graphics processor)", lines[0])
+
+    def test_mlx_failing_means_the_processor(self):
+        def fails(path, log=None):
+            parakeet._mlx_failed.append("x")
+        self.addCleanup(parakeet._mlx_failed.clear)
+        with mock.patch.object(parakeet.platform, "system", return_value="Darwin"), \
+                mock.patch.object(parakeet.platform, "machine", return_value="arm64"), \
+                mock.patch.object(parakeet.platform, "mac_ver", return_value=("15.1", ("", "", ""), "arm64")), \
+                mock.patch.object(parakeet, "load_mlx", side_effect=fails) as load:
+            for _ in range(2):
+                prelude.set_speech({"speech_engine": "parakeet"})
+                self.assertIs(prelude._get_model("", "base.en"), self.listener)
+        load.assert_called_once()
+
+    def test_mlx_not_imported_on_14(self):
+        prelude.set_speech({"speech_engine": "parakeet"})
+        with mock.patch.object(parakeet, "mlx_supported", return_value=False), \
+                mock.patch.dict(sys.modules, {"parakeet_mlx": None, "mlx": None}):
+            self.assertIs(prelude._get_model("", "base.en"), self.listener)
+
+    def test_kinds_on_a_new_mac(self):
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True):
+            self.assertEqual(prelude.engine_kinds({"speech_engine": "parakeet"}), ["int8", "mlx"])
+            self.assertEqual(prelude.engine_kinds({"speech_engine": "parakeet", "speech_device": "cpu"}), ["int8"])
+
+    def selftest(self, *args, cfg=None):
+        import app
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch.object(builder, "load_config", return_value=cfg or {}), contextlib.redirect_stdout(out), \
+                self.assertRaises(SystemExit) as end:
+            app._selftest(["app", "--selftest", *args])
+        return end.exception.code, out.getvalue()
+
+    def test_selftest_of_parakeet(self):
+        code, out = self.selftest("parakeet")
+        self.assertEqual(code, 0, out)
+        self.assertIn("selftest: model Parakeet: PRESENT before load", out)
+        self.assertIn("selftest: Parakeet: runs on the CPU", out)
+        self.assertNotIn("base.en", out)
+        self.load_cpu.side_effect = RuntimeError("broken")
+        prelude._models.clear()
+        code, out = self.selftest("parakeet")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED to load (broken)", out)
+
+    def test_selftest_checks_the_engine_of_the_settings(self):
+        _code, out = self.selftest()
+        self.assertIn("selftest: model base.en: PRESENT before load", out)
+        self.assertNotIn("Parakeet", out)
+        _code, out = self.selftest(cfg={"speech_engine": "parakeet"})
+        self.assertIn("selftest: Parakeet: runs on", out)
+
+    def test_the_searches_use_the_engine_of_the_settings(self):
+        cfg = {"speech_engine": "parakeet"}
+        used = []
+        with mock.patch.object(prelude, "find_start", side_effect=lambda *a, **k: used.append(
+                prelude.speech_engine()) or (None, 0.0, "")):
+            builder.find_service_start("x.wav", cfg, "Auto", log=lambda m: None)
+        with mock.patch.object(prelude, "find_end", side_effect=lambda *a, **k: used.append(
+                prelude.speech_engine()) or (None, 9.0, "")), \
+                mock.patch.object(audio, "duration", return_value=9.0):
+            builder.find_service_end("x.wav", cfg, 0.0, log=lambda m: None)
+        self.assertEqual(used, ["parakeet", "parakeet"])
+
+
+class CompareEngines(unittest.TestCase):
+    """tools/compare_engines.py: both engines on the same recordings."""
+
+    def setUp(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(prelude.__file__)), "tools", "compare_engines.py")
+        spec = importlib.util.spec_from_file_location("compare_engines", path)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+
+    def test_compare_engines(self):
+        def find(path, engine, device):
+            if path == "b.mkv" and engine == "whisper":
+                raise RuntimeError("no sound")
+            return {"start": 60.0 if engine == "whisper" else 61.5, "end": 3600.0, "seconds": 9.0, "note": "ok"}
+        rows = self.tool.compare(["a.mkv", "b.mkv"], "cpu", find=find)
+        self.assertEqual([(r["file"], r["engine"]) for r in rows],
+                         [("a.mkv", "whisper"), ("a.mkv", "parakeet"), ("b.mkv", "whisper"), ("b.mkv", "parakeet")])
+        self.assertIn("no sound", rows[2]["note"])
+        self.assertIsNone(rows[2]["start"])
+        text = self.tool.table(rows)
+        self.assertIn("+1.5", text)
+        self.assertIn("1:01.5", text)
+
+    def test_one_run_leaves_the_users_files_alone(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as here:
+            def start(path, cfg, mode, log):
+                self.assertEqual((cfg["speech_engine"], cfg["speech_device"]), ("parakeet", "cpu"))
+                with open(os.path.join(builder.data_dir(), "start_words.txt"), "w") as f:
+                    f.write("0:01 good")
+                return 1.0
+            with mock.patch.dict(os.environ, {"CHURCHRADIO_DATA_DIR": d}), \
+                    mock.patch.object(builder, "load_config", return_value={"end_phrase": "in peace"}), \
+                    mock.patch.object(builder, "find_service_start", side_effect=start), \
+                    mock.patch.object(builder, "find_service_end", return_value=None):
+                got = self.tool.one(os.path.join("x", "svc.mkv"), "parakeet", "cpu", here)
+                self.assertEqual(os.environ["CHURCHRADIO_DATA_DIR"], d)
+            self.assertEqual((got["start"], got["end"]), (1.0, None))
+            self.assertEqual(os.listdir(d), [])
+            self.assertEqual(os.listdir(here), ["svc parakeet start words.txt"])
 
 
 class Paths(unittest.TestCase):
@@ -1747,6 +2551,153 @@ class Windows(unittest.TestCase):
         w = songs_window.SongsPage(self.csv, [self.dir.name])
         self.addCleanup(w.shutdown)
         return w
+
+    # ---- Settings: Whisper or Parakeet, and where it runs ----
+    def speech_form(self, cfg, supported=True):
+        """The Settings page with these speech settings (on a made-up Windows PC, unless supported=False)."""
+        import gpu
+        for p in (mock.patch.object(gpu, "supported", return_value=supported),
+                  mock.patch.object(gpu, "driver", return_value=(1, 13010)),
+                  mock.patch.object(gpu, "installed", side_effect=lambda pack=None: self.pack_here),
+                  mock.patch.object(prelude, "_models_dir", return_value=self.dir.name)):
+            p.start()
+            self.addCleanup(p.stop)
+        base = {"broadcast_name": "Church Radio", "target_minutes": 60, "tolerance_seconds": 30}
+        w = setup_wizard.SettingsForm({**base, **cfg})
+        self.addCleanup(w.deleteLater)
+        return w
+
+    pack_here = False
+
+    def choose(self, box, value):
+        box.setCurrentIndex(box.findData(value))
+        box.activated.emit(box.currentIndex())
+
+    def test_speech_choice_is_saved(self):
+        w = self.speech_form({"speech_device": "cpu"})
+        self.assertEqual((w.engine.currentText(), w.device.currentText()), ("Whisper (the usual)", "The processor"))
+        c = w.collect()
+        self.assertEqual((c["speech_engine"], c["speech_device"]), ("whisper", "cpu"))
+        self.choose(w.engine, "parakeet")
+        self.choose(w.device, "nvidia")
+        c = w.collect()
+        self.assertEqual((c["speech_engine"], c["speech_device"]), ("parakeet", "nvidia"))
+        self.assertEqual([w.engine.itemData(i) for i in range(w.engine.count())], ["whisper", "parakeet"])
+
+    def test_choosing_the_card_asks_again_about_its_pack(self):
+        answered = {"speech_engine": "parakeet", "gpu_offer_parakeet": "never", "gpu_offer": "never"}
+        w = self.speech_form(answered)
+        self.assertEqual(w.collect()["gpu_offer_parakeet"], "never")  # nothing changed here
+        self.choose(w.device, "nvidia")
+        c = w.collect()
+        self.assertNotIn("gpu_offer_parakeet", c)
+        self.assertEqual(c["gpu_offer"], "never")
+
+    def test_run_on_is_for_windows(self):
+        w = self.speech_form({"speech_device": "cpu"}, supported=False)
+        self.assertTrue(w.device_row.isHidden())
+        self.assertEqual(w.collect()["speech_device"], "cpu")  # kept as it was
+
+    def test_download_sizes(self):
+        para = {"speech_engine": "parakeet"}
+        self.speech_form({}, supported=True)
+        with mock.patch.object(parakeet, "mlx_supported", return_value=False):
+            self.assertEqual(setup_wizard.models_mb({}), 620)
+            self.assertEqual(setup_wizard.models_mb(para), 646)
+            self.pack_here = True
+            self.assertEqual(setup_wizard.models_mb(para), 2075)
+            self.pack_here = False
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True):
+            self.assertEqual(setup_wizard.models_mb(para), 3118)
+
+    def test_the_choice_shows_what_must_be_downloaded(self):
+        w = self.speech_form({})
+        ready = {"whisper": True, "parakeet": False}
+        with mock.patch.object(prelude, "speech_ready", side_effect=lambda c: ready[prelude.engine_of(c)]), \
+                mock.patch.object(parakeet, "mlx_supported", return_value=False):
+            w.show_models()
+            self.assertIn("already on this PC", w.model_note.text())
+            self.assertFalse(w.dl_btn.isEnabled())
+            self.choose(w.engine, "parakeet")
+            self.assertIn("646 MB", w.model_note.text())
+            self.assertTrue(w.dl_btn.isEnabled())
+            self.assertIn("listens again", w.speech_note.text())
+
+    def test_an_old_driver_is_told(self):
+        import gpu
+        w = self.speech_form({"speech_engine": "parakeet"})
+        gpu.driver.return_value = (1, 12080)
+        w.speech_changed()
+        self.assertIn("Update the NVIDIA driver", w.speech_note.text())
+
+    def test_download_fetches_the_chosen_engine(self):
+        w = self.speech_form({"speech_engine": "parakeet"})
+        with mock.patch.object(prelude, "fetch_speech") as fetch, \
+                mock.patch.object(prelude, "speech_ready", return_value=True):
+            w.start_download()
+            w.download["thread"].join(5)
+            w.watch_download()
+        self.assertEqual(fetch.call_args.args[0]["speech_engine"], "parakeet")
+        self.assertIn("already on this PC", w.model_note.text())
+
+    def test_the_offer_names_the_pack_of_the_engine(self):
+        import gpu
+        banner = mainwindow.GpuBanner(lambda: None, lambda: None, lambda v: None)
+        self.addCleanup(banner.deleteLater)
+        banner.offer()
+        self.assertIn("cuBLAS", banner.sub.text())
+        self.assertEqual(banner.get_btn.text(), "Download (568 MB)")
+        banner.offer(gpu.PARAKEET_PACK)
+        self.assertNotIn("cuBLAS", banner.sub.text())
+        self.assertIn("1,429 MB", banner.sub.text())  # the model for the card comes on top
+        self.assertEqual(banner.get_btn.text(), "Download (1,168 MB)")
+
+    def test_the_offered_pack_is_the_one_downloaded_and_answered(self):
+        import gpu
+        window = mainwindow.MainWindow()
+        self.addCleanup(window.close)
+        saved = {}
+        with mock.patch.object(builder, "load_config", return_value={"speech_engine": "parakeet"}), \
+                mock.patch.object(builder, "save_config", side_effect=saved.update), \
+                mock.patch.object(gpu, "download") as get, mock.patch.object(prelude, "fetch_speech") as fetch:
+            window.gpu_told("gpu-due", (True, gpu.PARAKEET_PACK))
+            window.answer_gpu_offer("never")
+            window.get_gpu_pack()
+            for _ in range(100):
+                time.sleep(0.02)
+                window.poll() if hasattr(window, "poll") else self.app.processEvents()
+                if fetch.called:
+                    break
+        self.assertEqual(saved.get("gpu_offer_parakeet"), "never")
+        self.assertNotIn("gpu_offer", saved)
+        self.assertIs(get.call_args.kwargs["pack"], gpu.PARAKEET_PACK)
+        fetch.assert_called_once()  # and the model for the card
+
+    def test_a_model_that_did_not_come_is_told(self):
+        import gpu
+        window = mainwindow.MainWindow()
+        self.addCleanup(window.close)
+        window.gpu_banner.offer(gpu.PARAKEET_PACK)
+        with mock.patch.object(gpu, "download"), \
+                mock.patch.object(prelude, "fetch_speech", side_effect=parakeet.ParakeetError("no space")):
+            window.get_gpu_pack()
+            for _ in range(100):
+                time.sleep(0.02)
+                window.poll()
+                if not window.gpu_getting:
+                    break
+        self.assertIn("could not be downloaded", window.gpu_banner.head.text())
+        self.assertIn("no space", window.gpu_banner.sub.text())
+
+    def test_after_the_pack_the_app_may_have_to_start_again(self):
+        import gpu
+        window = mainwindow.MainWindow()
+        self.addCleanup(window.close)
+        window.gpu_banner.offer(gpu.PARAKEET_PACK)
+        for loaded, want in ((True, "Start the app again"), (False, "will be used")):
+            with mock.patch.object(gpu, "must_start_again", return_value=loaded):
+                window.gpu_told("gpu-done", "")
+            self.assertIn(want, window.gpu_banner.head.text())
 
     def test_theme(self):
         ui.apply_theme(self.app, "dark")

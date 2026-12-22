@@ -6,7 +6,7 @@ on:
       version:
         description: "Release tag (e.g. v1.0.0)"
         required: true
-        default: "v1.7.0"
+        default: "v1.8.0"
   push:
     tags:
       - "v*"
@@ -115,6 +115,11 @@ jobs:
           if (-not (Test-Path dist\ChurchRadio-Studio\ChurchRadio-Studio.exe)) { throw "PyInstaller did not make the program folder" }
           $mb = [math]::Round(((Get-ChildItem dist\ChurchRadio-Studio -Recurse -File | Measure-Object Length -Sum).Sum)/1MB, 1)
           Write-Host "Program folder: $mb MB"
+          # NVIDIA's libraries are downloaded by those who want them (gpu.py), never shipped.
+          # (cudnn64_9.dll, 0.3 MB, is part of the ctranslate2 package.)
+          $nv = @(Get-ChildItem dist\ChurchRadio-Studio -Recurse -File | Where-Object {
+              $_.Name -like "cublas*" -or $_.Name -like "cudnn_*" -or $_.Name -eq "onnxruntime_providers_cuda.dll" })
+          if ($nv.Count) { throw "NVIDIA libraries in the program folder: $($nv.Name -join ', ')" }
 
       # ffmpeg is installed with the app: the LGPL build made by the ffmpeg-windows job (no GPL
       # parts, so it can be shipped with this app). The step checks that it is LGPL, that it can
@@ -204,6 +209,17 @@ jobs:
           $o2 = Invoke-Selftest
           if ($o2 -notmatch "PRESENT before load" -or $o2 -match "MISSING before load") { throw "Run 2 would download the models again." }
           if ($o2 -notmatch "selftest: OK") { throw "Selftest run 2 failed." }
+
+          Write-Host "=== Parakeet (--selftest parakeet: downloads its model once) ==="
+          # First as Explorer and Task Scheduler start it: with no console the program has no stdout and
+          # stderr, and what writes to them fails. This run downloads the model.
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "parakeet" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Host "Without a console it failed (exit code $($p.ExitCode)); the same with one:" }
+          $noConsole = $p.ExitCode
+          $o3 = (& $exe --selftest parakeet 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+          Write-Host $o3
+          if ($o3 -notmatch "selftest: OK" -or $o3 -notmatch "selftest: Parakeet: runs on") { throw "Parakeet does not work." }
+          if ($noConsole -ne 0 -or $o3 -match "MISSING before load") { throw "Parakeet does not download without a console." }
 
           Write-Host "=== Window test (--uitest: every window is made once, off screen) ==="
           $ui = (& $exe --uitest 2>&1 | ForEach-Object { [string]$_ }) -join "`n"

@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["CHURCHRADIO_DATA_DIR"] = tempfile.mkdtemp(prefix="churchradio-test-data-")
 
 import audio  # noqa: E402
+import numpy as np  # noqa: E402
+import parakeet  # noqa: E402
 import paths  # noqa: E402
 import builder  # noqa: E402
 import catalog  # noqa: E402
@@ -1109,6 +1111,43 @@ class GpuPack(unittest.TestCase):
         with mock.patch.object(self.gpu, "card_count", side_effect=AssertionError("asked")):
             self.assertEqual(prelude._device(), "cpu")
         prelude.set_speech_device("auto")
+
+
+class Parakeet(unittest.TestCase):
+    """The second speech engine (parakeet.py): its results look like faster-whisper's."""
+
+    def test_tokens_become_words(self):
+        w = parakeet.words_from_tokens([(" Good", 1.0, 1.2, 0.9), (" mor", 1.3, 1.4, 0.8),
+                                        ("ning", 1.4, 1.6, 0.6), (",", 1.6, 1.6, 0.99)])
+        self.assertEqual([(x.word, x.start, x.end, x.probability) for x in w],
+                         [("Good", 1.0, 1.2, 0.9), ("morning,", 1.3, 1.6, 0.6)])  # the least sure part counts
+        self.assertEqual(parakeet.words_from_tokens([]), [])
+        self.assertEqual(parakeet.words_from_tokens([("\u2581Go", 0, 1, 1.0)])[0].word, "Go")
+
+    def test_long_audio_is_heard_piece_by_piece_and_no_word_twice(self):
+        calls = []
+
+        def hear(piece):  # one word a second, named by its second in the whole recording
+            at = int(piece[0])
+            calls.append(at)
+            return [(f" w{at + i}", float(i), i + 0.5, 1.0) for i in range(len(piece) // 16000)]
+
+        audio = np.repeat(np.arange(70, dtype=np.float32), 16000)
+        segs, info = parakeet.Listener(hear).transcribe(audio, language="en", beam_size=5)
+        self.assertIsNone(info)
+        self.assertEqual(calls, [])           # nothing is heard before it is asked for
+        first = next(segs)
+        self.assertEqual(calls, [0])          # an early stop hears no more
+        words = first.words + [w for s in segs for w in s.words]
+        self.assertEqual([w.word for w in words], [f"w{i}" for i in range(70)])
+        self.assertEqual(words[40].start, 40.0)
+
+    def test_short_or_wordless_audio(self):
+        hear = mock.Mock(return_value=[])
+        self.assertEqual(list(parakeet.Listener(hear).transcribe(np.zeros(100, np.float32))[0]), [])
+        hear.assert_not_called()
+        segs = list(parakeet.Listener(hear).transcribe(np.zeros(16000, np.float32))[0])
+        self.assertEqual([w for s in segs for w in s.words], [])
 
 
 class Paths(unittest.TestCase):

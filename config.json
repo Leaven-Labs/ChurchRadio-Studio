@@ -47,5 +47,6 @@
   "end_alt_window": 20,
   "end_alt_pad": 0.5,
   "end_search_minutes": 10,
+  "speech_engine": "whisper",
   "models_folder": ""
 }

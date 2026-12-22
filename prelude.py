@@ -426,6 +426,28 @@ _speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it cho
 _model_on = {}                     # model name -> "cuda" or "cpu"
 
 
+ENGINES = ("whisper", "parakeet")
+_engine = [ENGINES[0]]
+
+
+def set_speech(cfg):
+    """Take the speech recognition's settings from config.json: speech_engine ("whisper", the default,
+    or "parakeet") and speech_device. Called before each search, so a change in Settings counts at once."""
+    _engine[0] = engine_of(cfg)
+    set_speech_device(cfg.get("speech_device", "auto"))
+
+
+def engine_of(cfg):
+    """The engine these settings choose ("whisper" if the value is missing or unknown)."""
+    name = str(cfg.get("speech_engine") or "").strip().lower()
+    return name if name in ENGINES else ENGINES[0]
+
+
+def speech_engine():
+    """The engine the next model asked for belongs to."""
+    return _engine[0]
+
+
 def set_speech_device(setting="auto"):
     """speech_device from config.json: "auto" uses the NVIDIA card when the speed-up pack is there
     (gpu.py), "cpu" never does. Also call it after the pack is downloaded: the choice is made again
@@ -440,8 +462,54 @@ def _device():
     return _speech_device[1]
 
 
+def engine_kinds(cfg):
+    """The kinds of Parakeet's files (parakeet.FILES) this computer needs. The processor's always:
+    it is what runs if anything else fails, also without internet."""
+    return ["int8"]
+
+
+def speech_ready(cfg):
+    """True if the chosen engine's models are on this computer (nothing to download)."""
+    folder = _models_dir(cfg.get("models_folder", ""))
+    if engine_of(cfg) == "parakeet":
+        import parakeet
+        return all(parakeet.model_dir(folder, kind) for kind in engine_kinds(cfg))
+    return all(_model_ready(folder, name) for name in (MODEL_NAME, END_MODEL_NAME))
+
+
+def fetch_speech(cfg, log=None):
+    """Download what speech_ready misses."""
+    set_speech(cfg)
+    if engine_of(cfg) == "parakeet":
+        import parakeet
+        folder = _models_dir(cfg.get("models_folder", ""))
+        with _model_lock:
+            for kind in engine_kinds(cfg):
+                if not parakeet.model_dir(folder, kind):
+                    parakeet.download(folder, kind, log=log)
+        return
+    for name in (MODEL_NAME, END_MODEL_NAME):
+        _get_model(cfg.get("models_folder", ""), name, log=log)
+
+
+def _get_parakeet(models_folder="", log=None):
+    """Parakeet, ready to listen: one model for every search. Downloaded on first use."""
+    import parakeet
+    key = "parakeet"
+    with _model_lock:
+        if key not in _models:
+            folder = _models_dir(models_folder)
+            path = parakeet.model_dir(folder, "int8") or parakeet.download(folder, "int8", log=log)
+            _models[key] = parakeet.load_cpu(path, speech_threads())
+            _model_on[key] = "cpu"
+            if log:
+                log(f"Model Parakeet: loaded from {path} (runs on the CPU, {speech_threads()} threads)")
+    return _models[key]
+
+
 def _get_model(models_folder="", name=MODEL_NAME, log=None):
-    """Load a model, downloading only on first run.
+    """Load a model, downloading only on first run. With Parakeet chosen (set_speech) it is that one,
+    whatever the name; the rest of this is about the Whisper models.
 
     If the model files are already in the folder it is loaded straight from disk
     (no network); otherwise it is downloaded once to the fixed per-PC folder.
@@ -450,6 +518,8 @@ def _get_model(models_folder="", name=MODEL_NAME, log=None):
     ``log`` receives one line per model: where it was loaded from and what it runs on, or
     "downloading to <path> (first run only)".
     """
+    if speech_engine() == "parakeet":
+        return _get_parakeet(models_folder, log)
     folder = _models_dir(models_folder)
     path = _model_path(folder, name)  # existing model (no download) or None
     # Loaded again only if the device it is on is no longer the one chosen (the pack was downloaded,

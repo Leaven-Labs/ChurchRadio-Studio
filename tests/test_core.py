@@ -1231,6 +1231,116 @@ class Parakeet(unittest.TestCase):
         self.assertEqual(kw["sess_options"].intra_op_num_threads, 3)
 
 
+class SpeechEngine(unittest.TestCase):
+    """speech_engine in config.json: Whisper or Parakeet behind prelude._get_model."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.whisper = object()
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = mock.Mock(return_value=self.whisper)
+        self.listener = parakeet.Listener(lambda piece: [])
+        self.load_cpu = mock.Mock(return_value=self.listener)
+        for p in (mock.patch.dict(sys.modules, {"faster_whisper": fake}),
+                  mock.patch.object(prelude, "_models_dir", return_value=self.tmp),
+                  mock.patch.object(prelude, "_model_path", return_value=self.tmp),
+                  mock.patch.object(parakeet, "model_dir", side_effect=lambda f, k: os.path.join(f, k)),
+                  mock.patch.object(parakeet, "load_cpu", self.load_cpu),
+                  mock.patch.dict(prelude._models, clear=True), mock.patch.dict(prelude._model_on, clear=True),
+                  mock.patch.object(prelude, "_logged_models", set())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(prelude.set_speech, {})
+
+    def test_parakeet_is_one_model_for_both_searches(self):
+        prelude.set_speech({"speech_engine": "parakeet"})
+        lines = []
+        with mock.patch.dict(sys.modules, {"faster_whisper": None, "ctranslate2": None}):  # importing them fails
+            a = prelude._get_model("", "base.en", log=lines.append)
+            b = prelude._get_model("", "small.en", log=lines.append)
+        self.assertIs(a, self.listener)
+        self.assertIs(b, a)
+        self.load_cpu.assert_called_once_with(os.path.join(self.tmp, "int8"), prelude.speech_threads())
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^Model Parakeet: loaded from .* \(runs on the CPU, \d+ threads\)$")
+
+    def test_switching_the_engine_takes_effect_at_the_next_search(self):
+        for engine, want in (("whisper", self.whisper), ("parakeet", self.listener), ("whisper", self.whisper)):
+            prelude.set_speech({"speech_engine": engine})
+            self.assertIs(prelude._get_model("", "base.en"), want)
+
+    def test_unknown_engine_is_whisper(self):
+        for cfg in ({}, {"speech_engine": "x"}, {"speech_engine": None}):
+            prelude.set_speech(cfg)
+            self.assertEqual(prelude.speech_engine(), "whisper")
+        prelude.set_speech({"speech_engine": "Parakeet"})
+        self.assertEqual(prelude.speech_engine(), "parakeet")
+
+    def test_cut_settings_with_whisper_are_unchanged(self):
+        cfg = {"end_phrase": "in peace", "speech_device": "auto"}
+        before = json.dumps(["Auto", True, {"end_phrase": "in peace"}], sort_keys=True)  # as 1.7.0 saved it
+        self.assertEqual(builder.cut_settings(cfg, "Auto", True), before)
+        self.assertEqual(builder.cut_settings({**cfg, "speech_engine": "whisper"}, "Auto", True), before)
+        para = builder.cut_settings({**cfg, "speech_engine": "parakeet"}, "Auto", True)
+        self.assertNotEqual(para, before)
+        self.assertEqual(builder.cut_settings({**cfg, "speech_engine": "parakeet", "speech_device": "cpu"},
+                                              "Auto", True), para)
+
+    def test_find_end_with_parakeet(self):
+        said = [(" Go", 10.0, 10.2, 1.0), (" in", 10.2, 10.4, 1.0), (" peace.", 10.4, 10.8, 1.0),
+                (" Thanks", 12.0, 12.3, 1.0), (" be", 12.3, 12.4, 1.0), (" to", 12.4, 12.5, 1.0),
+                (" God.", 12.5, 13.0, 1.0)]
+        self.load_cpu.return_value = parakeet.Listener(lambda piece: said)
+        prelude.set_speech({"speech_engine": "parakeet"})
+        with mock.patch.object(prelude, "_read_audio", return_value=np.zeros(20 * 16000, np.float32)):
+            _found, end, _note = prelude.find_end("x.wav", 20.0)
+        self.assertAlmostEqual(end, 13.5)
+
+    def test_the_files_that_are_missing_are_fetched(self):
+        cfg = {"speech_engine": "parakeet"}
+        parakeet.model_dir.side_effect = lambda f, k: None
+        self.assertFalse(prelude.speech_ready(cfg))
+        with mock.patch.object(parakeet, "download") as get:
+            prelude.fetch_speech(cfg)
+        self.assertEqual([c.args[:2] for c in get.call_args_list], [(self.tmp, "int8")])
+        parakeet.model_dir.side_effect = lambda f, k: f
+        self.assertTrue(prelude.speech_ready(cfg))
+
+    def test_whisper_files_are_fetched_as_before(self):
+        self.assertTrue(prelude.speech_ready({}))
+        with mock.patch.object(prelude, "_model_path", return_value=None):
+            self.assertFalse(prelude.speech_ready({}))
+        with mock.patch.object(prelude, "_get_model") as get:
+            prelude.fetch_speech({"models_folder": "m"})
+        self.assertEqual([c.args[:2] for c in get.call_args_list], [("m", "base.en"), ("m", "small.en")])
+
+    def test_adding_songs_uses_the_engine_of_the_settings(self):
+        if add_songs is None:
+            self.skipTest("PySide6 not installed")
+        used = []
+        window = types.SimpleNamespace(items=["a.mp3"], stop=False, q=mock.Mock(), rows={}, keep=False,
+                                       models_folder="", min_words=6, get_edges=None, check_pd=False)
+        with mock.patch.object(builder, "load_config", return_value={"speech_engine": "parakeet"}), \
+                mock.patch.object(add_songs, "analyse", side_effect=lambda *a, **k: used.append(
+                    prelude.speech_engine()) or {}):
+            add_songs.SongReview.work(window)
+        self.assertEqual(used, ["parakeet"])
+
+    def test_the_searches_use_the_engine_of_the_settings(self):
+        cfg = {"speech_engine": "parakeet"}
+        used = []
+        with mock.patch.object(prelude, "find_start", side_effect=lambda *a, **k: used.append(
+                prelude.speech_engine()) or (None, 0.0, "")):
+            builder.find_service_start("x.wav", cfg, "Auto", log=lambda m: None)
+        with mock.patch.object(prelude, "find_end", side_effect=lambda *a, **k: used.append(
+                prelude.speech_engine()) or (None, 9.0, "")), \
+                mock.patch.object(audio, "duration", return_value=9.0):
+            builder.find_service_end("x.wav", cfg, 0.0, log=lambda m: None)
+        self.assertEqual(used, ["parakeet", "parakeet"])
+
+
 class Paths(unittest.TestCase):
     """The user's files live in their own folder, never in the (read-only) program folder."""
 

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QTableWidgetItem, QVBoxLayout)
 
 import audio
+import builder
 import catalog
 import identify
 import paths
@@ -208,6 +209,10 @@ class SongReview(QDialog):
 
     # ---- background work ----------------------------------------------------------------
     def work(self):
+        try:
+            prelude.set_speech(builder.load_config())
+        except (OSError, ValueError):
+            pass  # settings that cannot be read: the engine used last (Whisper at the start)
         try:
             hymns = hymn_lists()
         except Exception as e:  # noqa: BLE001

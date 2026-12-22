@@ -1,0 +1,170 @@
+# Temporary: the Mac job of release.yml on each of GitHub's Mac machines, to see which are free and
+# whether the app works there. It publishes nothing. To be removed again.
+name: Mac test
+
+on:
+  push:
+    branches: [claude/friendly-noether-457way]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Mac test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60   # the ffmpeg build takes about 4 minutes when not cached
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      FFMPEG_VERSION: "7.1.1"
+      LAME_VERSION: "3.100"
+      # SHA-256 of the two source downloads. With a new version above, put its SHA-256 here.
+      FFMPEG_SHA256: "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
+      LAME_SHA256: "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"  # onnxruntime and PyAV need macOS 14
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Run unit tests (stop if any fail)
+        run: python -m unittest discover -s tests -v
+
+      - name: Work out the version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then tag="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"
+          else tag="v0.0.0-dev$GITHUB_RUN_NUMBER"; fi
+          echo "CRS_TAG=$tag" >> "$GITHUB_ENV"
+          echo "CRS_VERSION=${tag#v}" >> "$GITHUB_ENV"
+          printf '%s' "${tag#v}" > version.txt
+          echo "Version: $tag"
+
+      - name: Cached ffmpeg build
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build/ffmpeg-mac
+          key: ffmpeg-${{ env.FFMPEG_VERSION }}-lame-${{ env.LAME_VERSION }}-macos14-arm64-v2
+
+      - name: Build ffmpeg (LGPL, with LAME for MP3)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/src" pre="$RUNNER_TEMP/prefix" out="$PWD/build/ffmpeg-mac"
+          mkdir -p "$src" "$pre" "$out"
+          cd "$src"
+          curl -fsSL --retry 5 -o lame.tar.gz "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz"
+          curl -fsSL --retry 5 -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+          # Stop if a download is not the file that is expected.
+          printf '%s  %s\n' "$LAME_SHA256" lame.tar.gz "$FFMPEG_SHA256" ffmpeg.tar.xz | shasum -a 256 -c -
+          tar -xzf lame.tar.gz && tar -xJf ffmpeg.tar.xz
+          cd "lame-$LAME_VERSION"
+          sed -i '' '/lame_init_old/d' include/libmp3lame.sym   # the known macOS link fix (as Homebrew does)
+          ./configure --prefix="$pre" --disable-shared --enable-static --disable-frontend --disable-dependency-tracking
+          make -j"$(sysctl -n hw.ncpu)" && make install
+          cd "../ffmpeg-$FFMPEG_VERSION"
+          # --disable-autodetect: nothing from Homebrew is linked in; only macOS's own zlib.
+          ./configure --prefix="$pre" --disable-autodetect --enable-zlib --enable-libmp3lame \
+            --disable-ffplay --disable-doc --disable-debug --disable-network \
+            --extra-cflags="-I$pre/include" --extra-ldflags="-L$pre/lib"
+          make -j"$(sysctl -n hw.ncpu)" && make install
+          cp "$pre/bin/ffmpeg" "$pre/bin/ffprobe" "$out/"
+          cp COPYING.LGPLv2.1 "$out/LICENSE-ffmpeg-LGPL-2.1.txt"
+          cp LICENSE.md "$out/LICENSE-ffmpeg.md"
+          cp "../lame-$LAME_VERSION/COPYING" "$out/LICENSE-lame-LGPL.txt"
+          printf '%s\n' \
+            "ffmpeg is free software licensed under the GNU Lesser General Public License (LGPL) 2.1 or later." \
+            "This copy was built for ChurchRadio Studio from the unchanged sources of ffmpeg $FFMPEG_VERSION" \
+            "(https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz) and LAME $LAME_VERSION (LGPL, for MP3;" \
+            "https://lame.sourceforge.io), with no GPL parts. The build steps are in the 'macos' job of" \
+            "https://github.com/Leaven-Labs/ChurchRadio-Studio/blob/main/.github/workflows/release.yml." \
+            "ChurchRadio Studio runs ffmpeg as a separate program; it is not changed." > "$out/README-ffmpeg.txt"
+
+      - name: Check ffmpeg
+        run: |
+          set -euo pipefail
+          tools/check_ffmpeg.sh build/ffmpeg-mac/ffmpeg
+          for b in ffmpeg ffprobe; do
+            otool -L "build/ffmpeg-mac/$b"
+            if otool -L "build/ffmpeg-mac/$b" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/)'; then
+              echo "$b links a library that is not part of macOS."; exit 1
+            fi
+            lipo -archs "build/ffmpeg-mac/$b"
+          done
+
+      - name: Build the app (PyInstaller)
+        run: |
+          pyinstaller ChurchRadio-Studio.spec
+          test -x "dist/ChurchRadio Studio.app/Contents/MacOS/ChurchRadio-Studio" || { echo "PyInstaller did not make the app"; exit 1; }
+
+      # ffmpeg and the licenses go in Contents/Resources (paths.resources_dir()). Adding files breaks
+      # PyInstaller's signature, so the whole app is signed again (ad hoc): a broken signature makes
+      # macOS call a downloaded app "damaged".
+      - name: Add ffmpeg and the licenses, sign ad hoc
+        run: |
+          set -euo pipefail
+          app="dist/ChurchRadio Studio.app"
+          res="$app/Contents/Resources"
+          mkdir -p "$res/ffmpeg" "$res/licenses"
+          cp build/ffmpeg-mac/* "$res/ffmpeg/"
+          python tools/third_party_licenses.py "$res/licenses/THIRD-PARTY-LICENSES.txt"
+          grep -q faster-whisper "$res/licenses/THIRD-PARTY-LICENSES.txt" || { echo "The license list is missing faster-whisper."; exit 1; }
+          cp LICENSE "$res/licenses/LICENSE.txt"
+          codesign --force --sign - "$res/ffmpeg/ffmpeg" "$res/ffmpeg/ffprobe"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Pack the .dmg
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          ditto "dist/ChurchRadio Studio.app" "$stage/ChurchRadio Studio.app"
+          ln -s /Applications "$stage/Applications"
+          for i in 1 2 3 4 5; do   # hdiutil is sometimes "busy" on CI machines
+            hdiutil create -volname "ChurchRadio Studio" -srcfolder "$stage" -ov -format UDZO \
+              dist/ChurchRadio-Studio-macOS.dmg && break
+            sleep $((i * 5))
+          done
+          test -f dist/ChurchRadio-Studio-macOS.dmg
+          ls -l dist/ChurchRadio-Studio-macOS.dmg
+
+      # Install from the .dmg as a user would (copy the app to /Applications), then test it.
+      - name: Install and smoke test
+        run: |
+          set -euo pipefail
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" dist/ChurchRadio-Studio-macOS.dmg
+          ditto "$mnt/ChurchRadio Studio.app" "/Applications/ChurchRadio Studio.app"
+          hdiutil detach "$mnt"
+          app="/Applications/ChurchRadio Studio.app"
+          codesign --verify --deep --strict "$app"
+          test -f "$app/Contents/Resources/licenses/THIRD-PARTY-LICENSES.txt" || { echo "The licenses are missing."; exit 1; }
+          tools/smoke_test.sh "$app/Contents/MacOS/ChurchRadio-Studio" "$app/Contents/Resources/ffmpeg" \
+            "$HOME/Library/Application Support/ChurchRadio Studio" "/Users/Shared/ChurchRadio Studio/models" "$CRS_VERSION"
+
+      - name: Upload the .dmg as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mac-test-${{ matrix.os }}
+          path: dist/ChurchRadio-Studio-macOS.dmg
+          retention-days: 3
+

@@ -1,17 +1,20 @@
 # What the program needs, each at one exact version, so every build uses the same code.
-# Asked for directly: PySide6-Essentials, numpy, faster-whisper, onnx-asr, churchyear. The rest is what those
-# need. churchyear (Leaven Labs, MIT, no dependencies of its own) comes from GitHub at its v1.0.0
+# Asked for directly: PySide6-Essentials, numpy, faster-whisper, onnx-asr, churchyear, and on a Mac
+# parakeet-mlx. The rest is what those need. churchyear (Leaven Labs, MIT, no dependencies of its own) comes from GitHub at its v1.0.0
 # commit because it isn't on PyPI yet; Dependabot doesn't update it, so change the commit by hand.
 # The lines with "sys_platform" are only installed on that system; keep them (the file serves
 # Windows, Mac and Linux). Dependabot (.github/dependabot.yml) proposes newer versions.
 # To work the whole list out again:
-#   printf 'PySide6-Essentials>=6.8\nnumpy\nfaster-whisper\nonnx-asr\nchurchyear @ git+https://github.com/Leaven-Labs/churchyear@v1.0.0\n' | uv pip compile - --universal --python-version 3.12 --no-header --no-annotate
+#   printf 'PySide6-Essentials>=6.8\nnumpy\nfaster-whisper\nonnx-asr\nparakeet-mlx; sys_platform == "darwin"\nchurchyear @ git+https://github.com/Leaven-Labs/churchyear@v1.0.0\n' | uv pip compile - --universal --python-version 3.12 --no-header --no-annotate
+annotated-doc==0.0.7 ; sys_platform == 'darwin'
+annotated-types==0.8.0 ; sys_platform == 'darwin'
 anyio==4.16.0 ; sys_platform != 'emscripten'
 av==19.1.0
 churchyear @ git+https://github.com/Leaven-Labs/churchyear@5142751d65a3e41e2d74edd6a57a249360a587ed
 click==8.5.1
 colorama==0.4.6 ; sys_platform == 'win32'
 ctranslate2==4.9.3
+dacite==1.9.3 ; sys_platform == 'darwin'
 faster-whisper==1.2.1
 filelock==4.6.1
 flatbuffers==26.12.11
@@ -23,15 +26,27 @@ httpx2==2.18.1
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
 huggingface-hub==2.7.0
 idna==3.22
+markdown-it-py==4.4.0 ; sys_platform == 'darwin'
+mdurl==0.1.2 ; sys_platform == 'darwin'
+mlx==0.33.0 ; sys_platform == 'darwin'
+mlx-metal==0.33.0 ; sys_platform == 'darwin'
 numpy==2.5.5
 onnx-asr==0.13.0
 onnxruntime==1.32.0
 packaging==26.4
+parakeet-mlx==0.8.2 ; sys_platform == 'darwin'
 protobuf==7.37.0
+pydantic==2.14.4 ; sys_platform == 'darwin'
+pydantic-core==2.50.5 ; sys_platform == 'darwin'
+pygments==2.21.0 ; sys_platform == 'darwin'
 pyside6-essentials==6.12.1
 pyyaml==6.0.5
+rich==15.0.0 ; sys_platform == 'darwin'
+shellingham==1.5.4 ; sys_platform == 'darwin'
 shiboken6==6.12.1
 tokenizers==0.23.3
 tqdm==4.70.1
 truststore==0.10.5 ; sys_platform != 'emscripten'
+typer==0.29.5 ; sys_platform == 'darwin'
 typing-extensions==4.16.0
+typing-inspection==0.4.5 ; sys_platform == 'darwin'

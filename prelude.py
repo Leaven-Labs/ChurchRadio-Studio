@@ -423,7 +423,7 @@ def speech_threads():
 
 
 _said = set()  # why the card is not used: each reason is logged once
-_speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it chose ("cuda", "cpu" or None)
+_speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it chose ("cuda", "mlx", "cpu" or None)
 _model_on = {}                     # model name -> "cuda" or "cpu"
 
 
@@ -456,11 +456,19 @@ def set_speech_device(setting="auto"):
     _speech_device[:] = [str(setting or "auto").lower(), None]
 
 
+def _mlx_wanted(cfg):
+    """True if Parakeet is to run with MLX (a Mac with macOS 15 or newer, and it has not failed)."""
+    if engine_of(cfg) != "parakeet" or str(cfg.get("speech_device", "auto")).lower() == "cpu":
+        return False
+    import parakeet
+    return parakeet.mlx_supported() and not parakeet._mlx_failed
+
+
 def _device():
     if _speech_device[1] is None:
         import gpu
         cfg = {"speech_engine": speech_engine(), "speech_device": _speech_device[0]}
-        _speech_device[1] = "cuda" if gpu.ready(cfg) else "cpu"
+        _speech_device[1] = "mlx" if _mlx_wanted(cfg) else "cuda" if gpu.ready(cfg) else "cpu"
     return _speech_device[1]
 
 
@@ -469,7 +477,7 @@ def engine_kinds(cfg):
     it is what runs if anything else fails, also without internet."""
     import gpu
     card = gpu.supported() and gpu.wanted(cfg) and gpu.installed(gpu.PARAKEET_PACK)
-    return ["int8"] + (["fp16"] if card else [])
+    return ["int8"] + (["fp16"] if card else []) + (["mlx"] if _mlx_wanted(cfg) else [])
 
 
 def speech_ready(cfg):
@@ -497,19 +505,22 @@ def fetch_speech(cfg, log=None):
 
 
 def _parakeet_on(device, folder, log):
-    """(Parakeet on this device, its files), or (None, None) if it does not work there: "cuda" is
-    tried, "cpu" must work (its files are downloaded if they are not here)."""
+    """(Parakeet on this device, its files), or (None, None) if it does not work there: "cuda" and
+    "mlx" are tried, "cpu" must work (its files are downloaded if they are not here)."""
     import parakeet
     if device == "cpu":
         path = parakeet.model_dir(folder, "int8") or parakeet.download(folder, "int8", log=log)
         return parakeet.load_cpu(path, speech_threads()), path
-    import gpu
+    kind = "fp16" if device == "cuda" else "mlx"
     try:
-        path = parakeet.model_dir(folder, "fp16") or parakeet.download(folder, "fp16", log=log)
+        path = parakeet.model_dir(folder, kind) or parakeet.download(folder, kind, log=log)
     except parakeet.ParakeetError as e:
         if log:
             log(f"{e} The speech recognition runs on the CPU.")
         return None, None
+    if device == "mlx":
+        return parakeet.load_mlx(path, log), path
+    import gpu
     return gpu.load_parakeet(path, log), path
 
 
@@ -532,7 +543,8 @@ def _get_parakeet(models_folder="", log=None):
             model, path = _parakeet_on(want, folder, log)
         _models[key], _model_on[key] = model, want
         if log:
-            on = "the NVIDIA card" if want == "cuda" else f"the CPU, {speech_threads()} threads"
+            on = {"cuda": "the NVIDIA card", "mlx": "the Mac's graphics processor",
+                  "cpu": f"the CPU, {speech_threads()} threads"}[want]
             log(f"Model Parakeet: loaded from {path} (runs on {on})")
     return model
 

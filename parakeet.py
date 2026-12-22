@@ -15,6 +15,7 @@ up over the organ alone. Parakeet is nearly always sure of its words (median 100
 import hashlib
 import math
 import os
+import platform
 from collections import namedtuple
 
 RATE = 16000
@@ -207,3 +208,46 @@ def load_cuda(path):
     if used[0] != "CUDAExecutionProvider":  # onnxruntime uses the processor without a word
         raise ParakeetError(f"onnxruntime chose {used[0]}")
     return _try(_onnx_listener(model))
+
+
+_mlx_failed = []  # why MLX failed in this run of the app (then it is not tried again)
+
+
+def mlx_supported():
+    """True on a Mac that MLX runs on: Apple silicon, macOS 15 or newer (its packages need that; the
+    app itself also runs on 14)."""
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return False
+    try:
+        return int(platform.mac_ver()[0].split(".")[0]) >= 15
+    except ValueError:
+        return False
+
+
+def load_mlx(path, log=None):
+    """Parakeet with MLX on the Mac's graphics processor, from the "mlx" files at `path`, tried on a
+    second of silence, or None if anything fails: the caller then uses the processor. Logged once.
+
+    All of it runs in one thread of its own: MLX ties its work to the thread that began it, and the
+    app listens in a new thread for each build."""
+    try:
+        import mlx.core as mx
+        if not mx.metal.is_available():  # asked first: without Metal, MLX may end the program
+            raise ParakeetError("this Mac's graphics processor is not available")
+        from concurrent.futures import ThreadPoolExecutor
+
+        import parakeet_mlx
+        from parakeet_mlx.audio import get_logmel
+        worker = ThreadPoolExecutor(1, "mlx")
+        model = worker.submit(parakeet_mlx.from_pretrained, path).result()
+
+        def listen(piece):  # not model.transcribe: it reads a file, with an ffmpeg it looks for on PATH
+            mel = get_logmel(mx.array(piece), model.preprocessor_config)
+            return [(t.text, t.start, t.end, t.confidence) for t in model.generate(mel)[0].tokens]
+
+        return _try(Listener(lambda piece: worker.submit(listen, piece).result()))
+    except Exception as e:  # noqa: BLE001  any failure of MLX: the processor is used
+        _mlx_failed.append(str(e))
+        if log:
+            log(f"MLX could not be used ({e}); the speech recognition runs on the CPU.")
+        return None

@@ -1508,6 +1508,75 @@ class Parakeet(unittest.TestCase):
         self.assertEqual((kw["quantization"], kw["providers"]), ("int8", ["CPUExecutionProvider"]))
         self.assertEqual(kw["sess_options"].intra_op_num_threads, 3)
 
+    # ---- MLX (Mac) ----
+    def mac(self, version="15.0", machine="arm64", system="Darwin"):
+        for name, value in (("system", system), ("machine", machine), ("mac_ver", (version, ("",) * 3, machine))):
+            p = mock.patch.object(parakeet.platform, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_mlx_only_on_macos_15_with_apple_silicon(self):
+        for system, machine, version, want in (("Darwin", "arm64", "15.0", True), ("Darwin", "arm64", "26.1", True),
+                                               ("Darwin", "arm64", "14.7", False), ("Darwin", "x86_64", "15.0", False),
+                                               ("Windows", "AMD64", "", False), ("Linux", "aarch64", "", False)):
+            with self.subTest(system=system, version=version):
+                self.mac(version, machine, system)
+                self.assertIs(parakeet.mlx_supported(), want)
+
+    def fake_mlx(self, metal=True):
+        """mlx and parakeet_mlx made up; returns the model that from_pretrained gives."""
+        mx = types.ModuleType("mlx.core")
+        mx.metal = types.SimpleNamespace(is_available=lambda: metal)
+        mx.array = lambda a: a
+        mlx = types.ModuleType("mlx")
+        mlx.core = mx
+        pm, sound = types.ModuleType("parakeet_mlx"), types.ModuleType("parakeet_mlx.audio")
+        sound.get_logmel = lambda x, args: self.assertEqual(x.dtype, np.float32)  # it only works with that
+        token = lambda t, a, b, c: types.SimpleNamespace(text=t, start=a, end=b, duration=b - a, confidence=c)  # noqa: E731
+        model = mock.MagicMock()
+        model.generate.return_value = [types.SimpleNamespace(tokens=[token(" in", 1.0, 1.2, 0.9),
+                                                                     token(" peace", 1.2, 1.8, 0.7)])]
+        pm.from_pretrained = mock.Mock(return_value=model)
+        p = mock.patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mx, "parakeet_mlx": pm, "parakeet_mlx.audio": sound})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(parakeet._mlx_failed.clear)
+        return model, pm
+
+    def test_mlx_words(self):
+        model, pm = self.fake_mlx()
+        segs = list(parakeet.load_mlx("/m").transcribe(np.zeros(16000, np.float32))[0])
+        self.assertEqual(segs[0].words, [("in", 1.0, 1.2, 0.9), ("peace", 1.2, 1.8, 0.7)])
+        pm.from_pretrained.assert_called_once_with("/m")
+        model.transcribe.assert_not_called()  # it looks for ffmpeg on PATH
+
+    def test_mlx_stays_in_one_thread(self):
+        """The app searches in a new thread for each build; MLX wants the thread it was loaded in."""
+        import threading
+        model, pm = self.fake_mlx()
+        seen, words = [], model.generate.return_value
+        pm.from_pretrained.side_effect = lambda path: seen.append(threading.get_ident()) or model
+        model.generate.side_effect = lambda mel: seen.append(threading.get_ident()) or words
+        listener = parakeet.load_mlx("/m")
+        t = threading.Thread(target=lambda: list(listener.transcribe(np.zeros(16000, np.float32))[0]))
+        t.start()
+        t.join()
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(set(seen)), 1)
+
+    def test_mlx_failing_is_logged_once(self):
+        model, _pm = self.fake_mlx()
+        model.generate.side_effect = RuntimeError("no memory")  # the second of silence fails
+        lines = []
+        self.assertIsNone(parakeet.load_mlx("/m", lines.append))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("no memory", lines[0])
+
+    def test_no_metal_no_mlx(self):
+        _model, pm = self.fake_mlx(metal=False)
+        self.assertIsNone(parakeet.load_mlx("/m"))
+        pm.from_pretrained.assert_not_called()
+
 
 class SpeechEngine(unittest.TestCase):
     """speech_engine in config.json: Whisper or Parakeet behind prelude._get_model."""
@@ -1605,6 +1674,43 @@ class SpeechEngine(unittest.TestCase):
                     prelude.speech_engine()) or {}):
             add_songs.SongReview.work(window)
         self.assertEqual(used, ["parakeet"])
+
+    def test_a_new_mac_listens_with_mlx(self):
+        prelude.set_speech({"speech_engine": "parakeet"})
+        lines = []
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True), \
+                mock.patch.object(parakeet, "load_mlx", return_value="with mlx") as load:
+            self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "with mlx")
+            prelude.set_speech({"speech_engine": "parakeet"})
+            prelude._get_model("", "small.en", log=lines.append)
+        self.assertEqual(load.call_args.args[0], os.path.join(self.tmp, "mlx"))
+        load.assert_called_once()
+        self.load_cpu.assert_not_called()
+        self.assertIn("(runs on the Mac's graphics processor)", lines[0])
+
+    def test_mlx_failing_means_the_processor(self):
+        def fails(path, log=None):
+            parakeet._mlx_failed.append("x")
+        self.addCleanup(parakeet._mlx_failed.clear)
+        with mock.patch.object(parakeet.platform, "system", return_value="Darwin"), \
+                mock.patch.object(parakeet.platform, "machine", return_value="arm64"), \
+                mock.patch.object(parakeet.platform, "mac_ver", return_value=("15.1", ("", "", ""), "arm64")), \
+                mock.patch.object(parakeet, "load_mlx", side_effect=fails) as load:
+            for _ in range(2):
+                prelude.set_speech({"speech_engine": "parakeet"})
+                self.assertIs(prelude._get_model("", "base.en"), self.listener)
+        load.assert_called_once()
+
+    def test_mlx_not_imported_on_14(self):
+        prelude.set_speech({"speech_engine": "parakeet"})
+        with mock.patch.object(parakeet, "mlx_supported", return_value=False), \
+                mock.patch.dict(sys.modules, {"parakeet_mlx": None, "mlx": None}):
+            self.assertIs(prelude._get_model("", "base.en"), self.listener)
+
+    def test_kinds_on_a_new_mac(self):
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True):
+            self.assertEqual(prelude.engine_kinds({"speech_engine": "parakeet"}), ["int8", "mlx"])
+            self.assertEqual(prelude.engine_kinds({"speech_engine": "parakeet", "speech_device": "cpu"}), ["int8"])
 
     def test_the_searches_use_the_engine_of_the_settings(self):
         cfg = {"speech_engine": "parakeet"}

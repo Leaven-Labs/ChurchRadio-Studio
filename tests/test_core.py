@@ -1564,6 +1564,19 @@ class Parakeet(unittest.TestCase):
         self.assertEqual(len(seen), 3)
         self.assertEqual(len(set(seen)), 1)
 
+    def test_mlx_is_put_away_at_the_end_of_the_program(self):
+        import threading
+        # Without this MLX ends the program with an abort, and a finished --build looks failed.
+        model, _pm = self.fake_mlx()
+        seen = []
+        generate = model.generate
+        model.generate = lambda mel: (seen.append(threading.get_ident()), generate(mel))[1]
+        sys.modules["mlx.core"].clear_streams = lambda: seen.append(("cleared", threading.get_ident()))
+        with mock.patch.object(parakeet.atexit, "register") as at_exit:
+            parakeet.load_mlx("/m")
+        at_exit.call_args.args[0](*at_exit.call_args.args[1:])
+        self.assertEqual(seen[-1], ("cleared", seen[0]))  # in the thread that did the work
+
     def test_mlx_failing_is_logged_once(self):
         model, _pm = self.fake_mlx()
         model.generate.side_effect = RuntimeError("no memory")  # the second of silence fails

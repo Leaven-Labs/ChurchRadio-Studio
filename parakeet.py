@@ -12,11 +12,15 @@ Measured in December 2026 on read speech over organ-like sound (8.6 min, 3 threa
 service): 20 s against 98 s for Whisper small.en; 95 % of the quiet words against 70 %; no words made
 up over the organ alone. Parakeet is nearly always sure of its words (median 100 %).
 """
+import atexit
 import hashlib
 import math
 import os
 import platform
+import queue
+import threading
 from collections import namedtuple
+from concurrent.futures import Future
 
 RATE = 16000
 PIECE_SEC = 30.0     # long audio is heard in pieces ...
@@ -224,6 +228,36 @@ def mlx_supported():
         return False
 
 
+class _OneThread:
+    """Runs everything it is given in one thread. Not a ThreadPoolExecutor: that is closed already when
+    the atexit functions run, and MLX must be put away then, in the thread that used it."""
+
+    def __init__(self):
+        self.todo = queue.SimpleQueue()
+        threading.Thread(target=self._work, daemon=True, name="mlx").start()
+
+    def _work(self):
+        while True:
+            done, func, args = self.todo.get()
+            try:
+                done.set_result(func(*args))
+            except BaseException as e:  # noqa: BLE001  handed to the thread that asked
+                done.set_exception(e)
+
+    def run(self, func, *args, timeout=None):
+        done = Future()
+        self.todo.put((done, func, args))
+        return done.result(timeout)
+
+
+def _put_away(worker, mx):
+    """At the end of the program: without this, MLX ends it with an abort (seen with mlx 0.33.0)."""
+    try:
+        worker.run(mx.clear_streams, timeout=10)
+    except Exception:  # noqa: BLE001  the program ends anyway
+        pass
+
+
 def load_mlx(path, log=None):
     """Parakeet with MLX on the Mac's graphics processor, from the "mlx" files at `path`, tried on a
     second of silence, or None if anything fails: the caller then uses the processor. Logged once.
@@ -234,18 +268,17 @@ def load_mlx(path, log=None):
         import mlx.core as mx
         if not mx.metal.is_available():  # asked first: without Metal, MLX may end the program
             raise ParakeetError("this Mac's graphics processor is not available")
-        from concurrent.futures import ThreadPoolExecutor
-
         import parakeet_mlx
         from parakeet_mlx.audio import get_logmel
-        worker = ThreadPoolExecutor(1, "mlx")
-        model = worker.submit(parakeet_mlx.from_pretrained, path).result()
+        worker = _OneThread()
+        atexit.register(_put_away, worker, mx)
+        model = worker.run(parakeet_mlx.from_pretrained, path)
 
         def listen(piece):  # not model.transcribe: it reads a file, with an ffmpeg it looks for on PATH
             mel = get_logmel(mx.array(piece), model.preprocessor_config)
             return [(t.text, t.start, t.end, t.confidence) for t in model.generate(mel)[0].tokens]
 
-        return _try(Listener(lambda piece: worker.submit(listen, piece).result()))
+        return _try(Listener(lambda piece: worker.run(listen, piece)))
     except Exception as e:  # noqa: BLE001  any failure of MLX: the processor is used
         _mlx_failed.append(str(e))
         if log:

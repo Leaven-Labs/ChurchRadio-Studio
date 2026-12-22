@@ -25,7 +25,7 @@
 #   PATH, and C:\ffmpeg\bin.
 import os
 import sys
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs, copy_metadata
 
 # faster-whisper ships ctranslate2 binaries and assets; collect their data files.
 faster_whisper_data = collect_data_files("faster_whisper")
@@ -39,6 +39,15 @@ except Exception:
 # follows them. We collect their data (sentencepiece vocab, etc.) to be safe.
 tokenizers_data = collect_data_files("tokenizers")
 huggingface_data = collect_data_files("huggingface_hub")
+# onnx-asr (Parakeet) reads small ONNX files inside its package. The Parakeet *models* and NVIDIA's
+# libraries are NOT bundled: they are downloaded when Parakeet is chosen (parakeet.py, gpu.py).
+onnx_asr_data = collect_data_files("onnx_asr") + copy_metadata("onnx-asr")  # it asks for its own version
+# On a Mac: MLX, with its library and the compiled code for the graphics processor (mlx.metallib).
+mlx_binaries, mlx_hidden = [], []
+if sys.platform == "darwin":
+    onnx_asr_data += collect_data_files("mlx", includes=["**/*.metallib"])
+    mlx_binaries = collect_dynamic_libs("mlx")
+    mlx_hidden = ["mlx.core", "mlx._reprlib_fix", "mlx.__array_api_info", "parakeet_mlx", "parakeet_mlx.audio"]
 # The churchyear package reads its commemorations list (a CSV inside the package) when asked.
 churchyear_data = collect_data_files("churchyear")
 
@@ -59,12 +68,12 @@ app_defaults += [("assets/icon.ico", "assets"), ("assets/icon-256.png", "assets"
                  ("assets/ui-tick.png", "assets"), ("assets/ui-chevron.png", "assets")]
 
 datas = []
-for d in (faster_whisper_data, tokenizers_data, huggingface_data, churchyear_data):
+for d in (faster_whisper_data, tokenizers_data, huggingface_data, onnx_asr_data, churchyear_data):
     datas.extend(d)
 datas.extend(app_defaults)
 
 binaries = []
-for lib in ctranslate2_libs:
+for lib in ctranslate2_libs + mlx_binaries:
     binaries.append(lib)
 
 hiddenimports = (
@@ -72,6 +81,8 @@ hiddenimports = (
     + collect_submodules("ctranslate2")
     + collect_submodules("tokenizers")
     + collect_submodules("huggingface_hub")
+    + collect_submodules("onnx_asr", filter=lambda name: name != "onnx_asr.cli")
+    + mlx_hidden
     + ["mainwindow"]  # imported inside app.main(), after --build and --selftest
 )
 

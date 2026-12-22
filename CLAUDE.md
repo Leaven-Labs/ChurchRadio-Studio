@@ -133,8 +133,7 @@ item. Remove it from this file once it is built.
   `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To release: merge, then run
   the Release workflow (or push `v1.7.0`).
   - The NVIDIA pack (`gpu.py`, Windows only): cuBLAS 12 from NVIDIA's PyPI wheel (pinned URL, wheel and
-    DLL SHA-256), into `C:\ProgramData\ChurchRadio Studio
-vidia` (`CHURCHRADIO_GPU_DIR` for tests).
+    DLL SHA-256), into `C:\ProgramData\ChurchRadio Studio\nvidia` (`CHURCHRADIO_GPU_DIR` for tests).
     `mainwindow.GpuBanner` offers it at the start when `gpu.offer_due` (a card, no pack, `gpu_offer` not
     this version or "never"); asked in the app, not the installer, because updates run Setup silently.
     `prelude._get_model` loads on the card when `prelude._device()` says so (`speech_device` "auto",
@@ -145,6 +144,30 @@ vidia` (`CHURCHRADIO_GPU_DIR` for tests).
   - An existing config.json keeps its `end_phrase` (the notes
   tell the user to change it); `prelude.speech_threads` = physical cores (`physical_cores`, no extra
   package), at most `os.cpu_count() - 1`. The log notes name the phrases from the settings.
+- **1.8.0: Parakeet as a second speech engine (asked for by the maintainer, December 2026).**
+  `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To release: first the checks
+  at the end of `design/2026-12-22-parakeet-plan.md`, then merge and run the Release workflow (or push
+  `v1.8.0`). The design is `design/2026-12-22-parakeet-design.md`.
+  - `speech_engine` "whisper" (the default; nothing changes for it) or "parakeet"; `speech_device`
+    "auto", "cpu" or "nvidia". `parakeet.py` gives a `Listener` with faster-whisper's `transcribe`, so
+    the cut rules in `prelude.py` are shared. Processor: onnx-asr, int8. Card: the pack `nvidia-parakeet`
+    (`gpu.PARAKEET_PACK`) and the fp16 model. Mac: MLX on macOS 15 or newer, else the processor.
+  - The two NVIDIA packs cannot be used in one run: ctranslate2 brings its own `cudnn64_9.dll`
+    (CUDA 12), the Parakeet pack has the CUDA 13 one under the same name. So `gpu.must_start_again`: the
+    card is refused, with a line in the log, once the other was loaded.
+  - The pack's onnxruntime comes first on `sys.path`, before onnxruntime is first imported. **These
+    versions move together:** `onnxruntime` in requirements.txt and `onnxruntime-gpu` in
+    `gpu.PARAKEET_PACK`, with the CUDA and cuDNN wheels it needs. Dependabot changes only the first.
+  - MLX: the audio must be float32 (bfloat16 fails); all work in one thread; and that thread's streams
+    are cleared at exit (`parakeet._OneThread`, `_put_away`), or the program ends with an abort and a
+    finished `--build` looks failed.
+  - PyInstaller: onnx-asr needs its metadata, MLX the hidden import `mlx.__array_api_info`.
+  - Measured on 8.6 min of LibriSpeech over organ-like sound, 3 threads, not a real service: Parakeet
+    20 s, 96 % of normal and 95 % of quiet words, none made up; Whisper `small.en` 98 s, 94 %, 70 %, 5
+    made up. Its sureness is nearly always about 100 %, so the 75 % rule against chatter may do little.
+  - **Not yet tried on real hardware:** any NVIDIA card (does fp16 fit in the 4 GB of a GTX 1650
+    Super?), any Mac, and real services. `tools/compare_engines.py` shows both engines' cuts on the same
+    recordings; run it on the five Sundays below.
 - **Measured on real services (December 2026, the maintainer's PC: i7-10700, 8 cores / 16 threads,
   GTX 1650 Super; OBS running; five Sundays; the harness and results were in C:\ChurchRadio-Test).**
   - End phrase: "Go now in peace" missed "Now go in peace" and "So go in peace"; "Go in peace" missed

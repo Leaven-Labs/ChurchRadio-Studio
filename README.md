@@ -333,7 +333,7 @@ folder such as `~/Movies`.
 
 ## How the cuts work
 
-Speech recognition ([faster-whisper](https://github.com/SYSTRAN/faster-whisper)) finds the words that
+Speech recognition finds the words that
 start and end the service, allowing for small mistakes. The log lists every match heard, with its
 time and how sure it was.
 
@@ -358,11 +358,35 @@ answer if it comes within 20 seconds, otherwise a few seconds after the pastor's
 once (and again after an update, if you said "Not now") to download NVIDIA's free cuBLAS library
 (568 MB to download, 788 MB on disk). The speech recognition then runs on the card: finding the start
 and end took 2 to 5 times less time on a GTX 1650 Super than on an 8-core processor. It is kept in
-`C:\ProgramData\ChurchRadio Studio
-vidia` through updates; it is taken only from NVIDIA's package on
+`C:\ProgramData\ChurchRadio Studio\nvidia` through updates; it is taken only from NVIDIA's package on
 PyPI and used only if it matches its checksum. If the card or its driver fails, the app listens on the
 processor as before (the log says which it used). **Settings → Speech models** turns it off; delete
 the `nvidia` folder to remove it. Without a card, the app uses one thread per processor core.
+
+**Whisper or Parakeet.** Two speech engines can listen for the words; choose under **Settings →
+Speech models → Speech recognition**:
+
+- **Whisper** ([faster-whisper](https://github.com/SYSTRAN/faster-whisper)) is the usual one. The
+  rules for the cuts were tuned with it on real services.
+- **Parakeet**, by NVIDIA, is new here and less tried. In one test on a processor (8.6 minutes of read
+  speech over an organ-like sound, not a real service) it took a fifth of Whisper's time and heard
+  more of the quiet words. How well it finds the cuts in real services is not known yet, so check them
+  the first few times (tick **Check the cuts before the MP3 is written**). English only.
+
+When you change the engine, the cuts you made by hand are kept, and other recordings are listened to
+again. Parakeet downloads only when you choose it:
+
+| Parakeet runs on | Downloaded once |
+|---|---|
+| The processor (Windows, Linux, and a Mac with macOS 14) | 646 MB |
+| A Mac with macOS 15 or newer (with Apple's MLX) | 3,118 MB |
+| An NVIDIA card (Windows) | 2,075 MB, and NVIDIA's libraries: 1,168 MB (1,704 MB on disk) |
+
+The Mac's and the card's sizes include the processor's version, so a broadcast is still made if the
+card or MLX fails. Parakeet has its own NVIDIA libraries, in the folder `nvidia-parakeet` next to
+`nvidia`, and needs an NVIDIA driver for CUDA 13; with an older one the app says so and uses the
+processor. If Whisper has listened since you opened the app, start it again before Parakeet can use the
+card. **Run on** (Windows) chooses the card or the processor for either engine.
 
 **Silences.** Silences in the service longer than 5 seconds are shortened. Silence at the start and
 end of each song, and at the end of the service, is removed, so there are no gaps.
@@ -557,8 +581,9 @@ editor for the rest (close the app first).
 | `loudness_lufs` | `-16` | [Loudness](#loudness) of the MP3 (on the Settings page). `null` = not evened out. |
 | `compression` | 4:1 above -18 dB, +6 dB, limit -1 dB | `enabled`, `ratio`, `threshold_db`, `attack_ms` (20), `release_ms` (250), `makeup_db`, `limit_db`. |
 | `models_folder` | (none) | A folder that already holds the speech models. |
-| `speech_device` | `auto` | `auto`: the NVIDIA card when its pack is there (Windows); `cpu`: never (on the Settings page). |
-| `gpu_offer` | (none) | The version in which the NVIDIA pack was last offered and answered "Not now", or `never`. |
+| `speech_engine` | `whisper` | `whisper` or `parakeet`: [which speech recognition](#how-the-cuts-work) listens (on the Settings page). |
+| `speech_device` | `auto` | `auto`: the NVIDIA card when its pack is there (Windows), MLX on a Mac (Parakeet); `cpu`: always the processor; `nvidia`: like `auto` on Windows, and the log says why when the card is not used (on the Settings page). |
+| `gpu_offer`, `gpu_offer_parakeet` | (none) | The version in which the NVIDIA pack for Whisper or for Parakeet was last offered and answered "Not now", or `never`. |
 | `setup_done` | `false` | Set to `false` to see the setup wizard again. |
 
 </details>
@@ -579,8 +604,7 @@ the songs' measured loudness (`loudness.json`), the cuts of recent recordings (`
 | The program (and ffmpeg) | `C:\Program Files\ChurchRadio Studio` (or `%LOCALAPPDATA%\Programs\ChurchRadio Studio` if installed for you only) | `/Applications/ChurchRadio Studio.app` | `~/.local/share/churchradio-studio` |
 | Your settings folder | `%APPDATA%\ChurchRadio Studio` | `~/Library/Application Support/ChurchRadio Studio` | `~/.config/churchradio-studio` |
 | The speech models (one copy per computer on Windows and Mac) | `C:\ProgramData\ChurchRadio Studio\models` | `/Users/Shared/ChurchRadio Studio/models` | `~/.cache/churchradio-studio/models` |
-| NVIDIA's cuBLAS, if downloaded ([faster with an NVIDIA card](#how-the-cuts-work)) | `C:\ProgramData\ChurchRadio Studio
-vidia` | | |
+| NVIDIA's libraries, if downloaded ([faster with an NVIDIA card](#how-the-cuts-work)) | `C:\ProgramData\ChurchRadio Studio\nvidia` (Whisper), `...\nvidia-parakeet` (Parakeet) | | |
 
 To open your settings folder on Windows, paste `%APPDATA%\ChurchRadio Studio` into the File Explorer
 address bar; on a Mac, choose **Go → Go to Folder...** in the Finder. Uninstalling removes only the
@@ -661,6 +685,9 @@ where the program, your files, ffmpeg and the models are, loads both models, and
 ~/.local/bin/churchradio-studio --selftest
 ```
 
+It checks the speech engine chosen in Settings; `--selftest parakeet` checks Parakeet (and downloads it
+if it is not there yet) and says whether it runs on the processor, MLX or the NVIDIA card.
+
 ## For developers
 
 Python 3.11+. The windows are Qt, through [PySide6](https://doc.qt.io/qtforpython-6/).
@@ -715,6 +742,8 @@ their own setting. Run the script again after the look of the app changes.
 | `add_songs.py` | Add songs / Identify: the review table and saving. |
 | `builder.py` | Makes one broadcast: intro + service + songs. |
 | `prelude.py` | Speech recognition: finding the start and end of the service. |
+| `parakeet.py` | Parakeet, the second speech engine: its models, on the processor, an NVIDIA card or MLX. |
+| `gpu.py` | The NVIDIA packs (Windows): downloading, checking and using them. |
 | `audio.py` | ffmpeg: lengths, silence, trimming, joining, compression; stopping the work (Cancel). |
 | `picker.py` | Picks the songs that fill the time. |
 | `catalog.py` | The song list (`songs.csv`), seasons, songs with no words, importing a song list. |
@@ -729,7 +758,7 @@ their own setting. Run the script again after the look of the app changes.
 | `requirements.txt`, `requirements-build.txt` | The Python packages, at exact versions, for the program and for the build. |
 | `ChurchRadio-Studio.spec`, `installer.iss` | The PyInstaller and Inno Setup recipes. |
 | `ChurchRadio Studio.bat` | Starts the app from the source code on Windows. |
-| `tools/` | The third-party license collector, the Linux installer, the CI smoke test and ffmpeg check, and `screenshots.py`. |
+| `tools/` | The third-party license collector, the Linux installer, the CI smoke test and ffmpeg check, `screenshots.py`, and `compare_engines.py` (where Whisper and Parakeet each cut the same recordings). |
 | `tests/` | The tests (`test_core.py`) and saved Wikidata answers they use. |
 
 </details>
@@ -746,6 +775,11 @@ The downloads include the software below. The full license texts are installed i
 - **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** (MIT) with
   **[CTranslate2](https://github.com/OpenNMT/CTranslate2)** (MIT), and the **Whisper** speech models
   `base.en` and `small.en` (MIT), downloaded on first use.
+- **[onnx-asr](https://github.com/istupakov/onnx-asr)** (MIT) and, on the Mac,
+  **[parakeet-mlx](https://github.com/senstella/parakeet-mlx)** (Apache 2.0) with Apple's
+  **[MLX](https://github.com/ml-explore/mlx)** (MIT). The speech model **Parakeet TDT 0.6B v2** by NVIDIA
+  ([CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)), converted to ONNX by istupakov and to
+  MLX by mlx-community, is downloaded only when chosen.
 - **[Qt](https://www.qt.io)** through **[PySide6](https://doc.qt.io/qtforpython-6/)** (LGPL 3): the
   windows. The Qt libraries are separate files in the program folder, so they can be replaced; the
   license list says where the source code is.

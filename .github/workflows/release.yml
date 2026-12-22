@@ -597,6 +597,9 @@ jobs:
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
 
+      - name: Check that it runs on macOS 14
+        run: python tools/check_macos_version.py "dist/ChurchRadio Studio.app"
+
       - name: Pack the .dmg
         run: |
           set -euo pipefail

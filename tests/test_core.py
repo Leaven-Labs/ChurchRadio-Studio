@@ -1754,6 +1754,48 @@ class SpeechEngine(unittest.TestCase):
         self.assertEqual(used, ["parakeet", "parakeet"])
 
 
+class CompareEngines(unittest.TestCase):
+    """tools/compare_engines.py: both engines on the same recordings."""
+
+    def setUp(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(prelude.__file__)), "tools", "compare_engines.py")
+        spec = importlib.util.spec_from_file_location("compare_engines", path)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+
+    def test_compare_engines(self):
+        def find(path, engine, device):
+            if path == "b.mkv" and engine == "whisper":
+                raise RuntimeError("no sound")
+            return {"start": 60.0 if engine == "whisper" else 61.5, "end": 3600.0, "seconds": 9.0, "note": "ok"}
+        rows = self.tool.compare(["a.mkv", "b.mkv"], "cpu", find=find)
+        self.assertEqual([(r["file"], r["engine"]) for r in rows],
+                         [("a.mkv", "whisper"), ("a.mkv", "parakeet"), ("b.mkv", "whisper"), ("b.mkv", "parakeet")])
+        self.assertIn("no sound", rows[2]["note"])
+        self.assertIsNone(rows[2]["start"])
+        text = self.tool.table(rows)
+        self.assertIn("+1.5", text)
+        self.assertIn("1:01.5", text)
+
+    def test_one_run_leaves_the_users_files_alone(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as here:
+            def start(path, cfg, mode, log):
+                self.assertEqual((cfg["speech_engine"], cfg["speech_device"]), ("parakeet", "cpu"))
+                with open(os.path.join(builder.data_dir(), "start_words.txt"), "w") as f:
+                    f.write("0:01 good")
+                return 1.0
+            with mock.patch.dict(os.environ, {"CHURCHRADIO_DATA_DIR": d}), \
+                    mock.patch.object(builder, "load_config", return_value={"end_phrase": "in peace"}), \
+                    mock.patch.object(builder, "find_service_start", side_effect=start), \
+                    mock.patch.object(builder, "find_service_end", return_value=None):
+                got = self.tool.one(os.path.join("x", "svc.mkv"), "parakeet", "cpu", here)
+                self.assertEqual(os.environ["CHURCHRADIO_DATA_DIR"], d)
+            self.assertEqual((got["start"], got["end"]), (1.0, None))
+            self.assertEqual(os.listdir(d), [])
+            self.assertEqual(os.listdir(here), ["svc parakeet start words.txt"])
+
+
 class Paths(unittest.TestCase):
     """The user's files live in their own folder, never in the (read-only) program folder."""
 

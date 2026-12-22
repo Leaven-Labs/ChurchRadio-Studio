@@ -1121,6 +1121,10 @@ class ParakeetPack(unittest.TestCase):
     CFG = {"speech_engine": "parakeet"}
 
     def setUp(self):
+        for p in (mock.patch.object(parakeet, "mlx_supported", return_value=False),  # also when run on a Mac
+                  mock.patch.object(parakeet, "_mlx_failed", [])):
+            p.start()
+            self.addCleanup(p.stop)
         import gpu
         self.gpu = gpu
         tmp = tempfile.TemporaryDirectory()

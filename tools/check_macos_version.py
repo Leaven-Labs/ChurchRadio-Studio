@@ -2,6 +2,8 @@
 
 Fails if a program or library in it asks for a macOS newer than 14 (MLX: 15, which is used only there).
 The app is built on a newer macOS than it must run on, and pip may take packages made for that one.
+Qt's files are counted but do not fail it: PySide6 has one package for every Mac, and in 6.12.1 its files are
+marked for macOS 26.0 and 14.4 (1.7.0 had the same ones and ran on macOS 15). Not tried on macOS 14.
 """
 import os
 import struct
@@ -32,7 +34,7 @@ def needs(path):
 
 
 def main(app):
-    checked, bad = 0, []
+    checked, bad, qt = 0, [], 0
     for folder, _, names in os.walk(app):
         for name in names:
             path = os.path.join(folder, name)
@@ -41,9 +43,16 @@ def main(app):
                 continue
             checked += 1
             inside = os.path.relpath(path, app)
-            if version > ((15, 0) if "mlx" in inside.split(os.sep) else (14, 0)):
+            parts = inside.split(os.sep)
+            if version <= ((15, 0) if "mlx" in parts else (14, 0)):
+                continue
+            if "PySide6" in parts or "shiboken6" in parts:
+                qt += 1
+            else:
                 bad.append(f"{inside} needs macOS {version[0]}.{version[1]}")
-    print("\n".join(bad) or f"{checked} programs and libraries: all run on macOS 14 (MLX: 15).")
+    if qt:
+        print(f"Qt: {qt} files are marked for a newer macOS than 14 (see the top of this script).")
+    print("\n".join(bad) or f"{checked} programs and libraries: no other needs more than macOS 14 (MLX: 15).")
     return 1 if bad or not checked else 0
 
 

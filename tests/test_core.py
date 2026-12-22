@@ -1149,6 +1149,87 @@ class Parakeet(unittest.TestCase):
         segs = list(parakeet.Listener(hear).transcribe(np.zeros(16000, np.float32))[0])
         self.assertEqual([w for s in segs for w in s.words], [])
 
+    # ---- the model files ----
+    def tiny(self, contents):
+        """FILES with two tiny kinds; returns (folder, a snapshot_download that writes `contents`)."""
+        import hashlib
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        good = {"config.json": b"{}", "encoder.onnx": b"model"}
+        files = {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in good.items()}
+        patch = mock.patch.dict(parakeet.FILES, {"int8": ("org/para", "rev1", files)}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def snapshot(repo, revision, cache_dir, allow_patterns):  # like the real one: a file there is kept
+            d = os.path.join(cache_dir, "models--org--para", "snapshots", "rev1")
+            os.makedirs(d, exist_ok=True)
+            for name in allow_patterns:
+                if name in contents and not os.path.exists(os.path.join(d, name)):
+                    with open(os.path.join(d, name), "wb") as f:
+                        f.write(contents[name])
+            return d
+        return tmp.name, snapshot, good
+
+    def test_model_dir_needs_every_file_in_full(self):
+        folder, snapshot, good = self.tiny({"config.json": b"{}", "encoder.onnx": b"mode"})
+        self.assertIsNone(parakeet.model_dir(folder, "int8"))
+        d = snapshot("org/para", "rev1", folder, list(good))
+        self.assertIsNone(parakeet.model_dir(folder, "int8"))  # one byte short
+        with open(os.path.join(d, "encoder.onnx"), "wb") as f:
+            f.write(b"model")
+        self.assertEqual(parakeet.model_dir(folder, "int8"), d)
+
+    def test_download_is_pinned(self):
+        folder, snapshot, good = self.tiny({"config.json": b"{}", "encoder.onnx": b"model"})
+        lines = []
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=snapshot) as get:
+            d = parakeet.download(folder, "int8", log=lines.append)
+        get.assert_called_once_with("org/para", revision="rev1", cache_dir=folder, allow_patterns=list(good))
+        self.assertEqual(d, parakeet.model_dir(folder, "int8"))
+        self.assertIn("downloading", lines[0])
+
+    def test_download_checks_the_files(self):
+        folder, snapshot, _good = self.tiny({"config.json": b"{}", "encoder.onnx": b"wrong"})
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=snapshot):
+            with self.assertRaisesRegex(parakeet.ParakeetError, "checksum"):
+                parakeet.download(folder, "int8")
+        self.assertIsNone(parakeet.model_dir(folder, "int8"))
+
+    def test_a_half_file_is_downloaded_again(self):
+        folder, broken, good = self.tiny({"config.json": b"{}", "encoder.onnx": b"mo"})
+        broken("org/para", "rev1", folder, list(good))
+        _f, whole, _g = self.tiny({"config.json": b"{}", "encoder.onnx": b"model"})
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=whole):
+            self.assertTrue(parakeet.download(folder, "int8"))
+
+    def test_download_without_internet_is_said_plainly(self):
+        folder, snapshot, _good = self.tiny({"config.json": b"{}"})  # part of it was here already
+        for fails in (OSError("no route"), snapshot):  # the hub may also give the part that is on disk
+            with self.subTest(fails=fails), mock.patch("huggingface_hub.snapshot_download", side_effect=fails):
+                with self.assertRaisesRegex(parakeet.ParakeetError, "Could not download Parakeet.*internet"):
+                    parakeet.download(folder, "int8")
+
+    def test_size(self):
+        self.assertEqual(parakeet.size_mb(["int8"]), 646)
+        self.assertEqual(parakeet.size_mb(["int8", "fp16"]), 2075)  # the shared files count once
+        self.assertEqual(parakeet.size_mb(["int8", "mlx"]), 3118)
+
+    def test_the_processor_model(self):
+        """onnx-asr's results (natural logarithms, no probabilities) become words."""
+        result = types.SimpleNamespace(tokens=[" Go", " in", " pea", "ce"], timestamps=[1.0, 1.2, 1.4, 1.6],
+                                       end_timestamps=[1.1, 1.3, 1.6, 1.8], logprobs=[0.0, 0.0, 0.0, -0.6931472])
+        fake = types.ModuleType("onnx_asr")
+        fake.load_model = mock.MagicMock()
+        fake.load_model.return_value.with_timestamps.return_value.recognize.return_value = result
+        with mock.patch.dict(sys.modules, {"onnx_asr": fake}):
+            segs = list(parakeet.load_cpu("/p", 3).transcribe(np.zeros(16000, np.float32))[0])
+        self.assertEqual([w.word for w in segs[0].words], ["Go", "in", "peace"])
+        self.assertAlmostEqual(segs[0].words[2].probability, 0.5, places=5)
+        _a, kw = fake.load_model.call_args
+        self.assertEqual((kw["quantization"], kw["providers"]), ("int8", ["CPUExecutionProvider"]))
+        self.assertEqual(kw["sess_options"].intra_op_num_threads, 3)
+
 
 class Paths(unittest.TestCase):
     """The user's files live in their own folder, never in the (read-only) program folder."""

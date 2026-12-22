@@ -1,11 +1,11 @@
 # What the program needs, each at one exact version, so every build uses the same code.
-# Asked for directly: PySide6-Essentials, numpy, faster-whisper, churchyear. The rest is what those
+# Asked for directly: PySide6-Essentials, numpy, faster-whisper, onnx-asr, churchyear. The rest is what those
 # need. churchyear (Leaven Labs, MIT, no dependencies of its own) comes from GitHub at its v1.0.0
 # commit because it isn't on PyPI yet; Dependabot doesn't update it, so change the commit by hand.
 # The lines with "sys_platform" are only installed on that system; keep them (the file serves
 # Windows, Mac and Linux). Dependabot (.github/dependabot.yml) proposes newer versions.
 # To work the whole list out again:
-#   printf 'PySide6-Essentials>=6.8\nnumpy\nfaster-whisper\nchurchyear @ git+https://github.com/Leaven-Labs/churchyear@v1.0.0\n' | uv pip compile - --universal --python-version 3.12 --no-header --no-annotate
+#   printf 'PySide6-Essentials>=6.8\nnumpy\nfaster-whisper\nonnx-asr\nchurchyear @ git+https://github.com/Leaven-Labs/churchyear@v1.0.0\n' | uv pip compile - --universal --python-version 3.12 --no-header --no-annotate
 anyio==4.16.0 ; sys_platform != 'emscripten'
 av==19.1.0
 churchyear @ git+https://github.com/Leaven-Labs/churchyear@5142751d65a3e41e2d74edd6a57a249360a587ed
@@ -24,6 +24,7 @@ httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
 huggingface-hub==2.7.0
 idna==3.22
 numpy==2.5.5
+onnx-asr==0.13.0
 onnxruntime==1.32.0
 packaging==26.4
 protobuf==7.37.0

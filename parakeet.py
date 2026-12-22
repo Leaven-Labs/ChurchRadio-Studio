@@ -12,6 +12,9 @@ Measured in December 2026 on read speech over organ-like sound (8.6 min, 3 threa
 service): 20 s against 98 s for Whisper small.en; 95 % of the quiet words against 70 %; no words made
 up over the organ alone. Parakeet is nearly always sure of its words (median 100 %).
 """
+import hashlib
+import math
+import os
 from collections import namedtuple
 
 RATE = 16000
@@ -19,8 +22,108 @@ PIECE_SEC = 30.0     # long audio is heard in pieces ...
 OVERLAP_SEC = 5.0    # ... that overlap, so a word on the border is heard whole
 MIN_SEC = 0.1        # shorter audio has no word in it (and is too short for the model)
 
+MODEL = "nemo-parakeet-tdt-0.6b-v2"  # onnx-asr's name for it
+
+# What is downloaded: (Hugging Face repository, revision, {file: (bytes, SHA-256 or None)}). The
+# SHA-256 of small files is not kept by Hugging Face: only their size is compared where it is None.
+_ONNX = ("istupakov/parakeet-tdt-0.6b-v2-onnx", "5493f90c6c3e427f793f61f4529a9d4038c54ca6")
+_SHARED = {
+    "config.json": (221, "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c"),
+    "nemo128.onnx": (138778, "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07"),
+    "vocab.txt": (9384, "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"),
+}
+FILES = {
+    "int8": (*_ONNX, {  # for the processor
+        **_SHARED,
+        "encoder-model.int8.onnx": (
+            636386400, "cae99be49f7c3534ca5325aa268a824cea7892041683d52e2827d6797b1da93f"),
+        "decoder_joint-model.int8.onnx": (
+            9716793, "6f7419a468f5d001f29d80ff0fbaf11974232e92de5de69e98ac3b1598a527f4"),
+    }),
+    "fp16": (*_ONNX, {  # for an NVIDIA card
+        **_SHARED,
+        "encoder-model.fp16.onnx": (
+            1393389769, "3068105720c871cf31cf00230311fb545e0382c40f9c626d5308213ca75dd4a0"),
+        "decoder_joint-model.fp16.onnx": (
+            35792060, "4ded50ac400a360b8a31eee9ea1598799a42ca94475aa997fb58ae41cc502276"),
+    }),
+    "mlx": ("mlx-community/parakeet-tdt-0.6b-v2", "8ae155301e23d820d82aa60d24817c900e69e487", {  # for a Mac
+        "config.json": (36176, None),
+        "model.safetensors": (
+            2471559904, "b958c37a6baa6874a279108755c8f2818e27bf647d72d54800a234a421341dfe"),
+    }),
+}
+
 Word = namedtuple("Word", "word start end probability")
 Segment = namedtuple("Segment", "words")
+
+
+class ParakeetError(RuntimeError):
+    """The model could not be downloaded (the message says why, in plain words)."""
+
+
+def size_mb(kinds):
+    """The download for these kinds in MB (a file that two kinds share counts once)."""
+    files = {(FILES[k][0], name): size for k in kinds for name, (size, _sha) in FILES[k][2].items()}
+    return round(sum(files.values()) / 1e6)
+
+
+def _snapshot(folder, kind):
+    """Where huggingface_hub puts these files (the same layout as the Whisper models)."""
+    repo, revision, _files = FILES[kind]
+    return os.path.join(folder, "models--" + repo.replace("/", "--"), "snapshots", revision)
+
+
+def _bad(path, size):
+    return not os.path.isfile(path) or os.path.getsize(path) != size
+
+
+def model_dir(folder, kind):
+    """The folder with this kind of the model under `folder`, or None if a file is missing or not
+    whole (the checksum is only looked at after the download)."""
+    d = _snapshot(folder, kind)
+    return None if any(_bad(os.path.join(d, n), f[0]) for n, f in FILES[kind][2].items()) else d
+
+
+def _delete(path):
+    """Delete a file of the snapshot and the file it links to (else the hub would use that again)."""
+    for p in (os.path.realpath(path), path):
+        if os.path.lexists(p):
+            os.remove(p)
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def download(folder, kind, log=None):
+    """Download this kind of the model into `folder` and check it. Returns its folder."""
+    from huggingface_hub import snapshot_download
+    repo, revision, files = FILES[kind]
+    d = _snapshot(folder, kind)
+    if log:
+        log(f"Model Parakeet: downloading to {folder} (once, about {size_mb([kind])} MB)")
+    for name, (size, _sha) in files.items():
+        if _bad(os.path.join(d, name), size):
+            _delete(os.path.join(d, name))  # half a file from an earlier try
+    try:
+        snapshot_download(repo, revision=revision, cache_dir=folder, allow_patterns=list(files))
+    except Exception as e:  # noqa: BLE001  the network, the disk: said in plain words
+        raise ParakeetError(f"Could not download Parakeet ({e}). Check the internet connection and the "
+                            "space on the disk, or choose Whisper in Settings.") from e
+    if model_dir(folder, kind) is None:  # without internet the hub gives what is on the disk, if anything
+        raise ParakeetError("Could not download Parakeet: some files are missing. Check the internet "
+                            "connection, or choose Whisper in Settings.")
+    for name, (_size, sha) in files.items():
+        if sha and _sha256(os.path.join(d, name)) != sha:
+            _delete(os.path.join(d, name))
+            raise ParakeetError(f"Parakeet's {name} does not match its checksum (it is broken or was "
+                                "changed): not used. Try again later.")
+    return d
 
 
 def words_from_tokens(tokens):
@@ -62,3 +165,24 @@ class Listener:
                 return
             kept_to = upto
             at += step
+
+
+def _onnx_listener(path, quantization, options, providers):
+    import onnx_asr
+    model = onnx_asr.load_model(MODEL, path, quantization=quantization, sess_options=options,
+                                providers=providers).with_timestamps()
+
+    def hear(piece):
+        r = model.recognize(piece, sample_rate=RATE)
+        return [(t, a, b, math.exp(p)) for t, a, b, p in
+                zip(r.tokens or (), r.timestamps or (), r.end_timestamps or (), r.logprobs or ())]
+
+    return Listener(hear)
+
+
+def load_cpu(path, threads):
+    """Parakeet on the processor, from the "int8" files at `path`."""
+    import onnxruntime
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = threads
+    return _onnx_listener(path, "int8", options, ["CPUExecutionProvider"])

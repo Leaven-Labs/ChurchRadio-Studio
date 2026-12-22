@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12, onnx-asr 0.13.0, onnxruntime 1.32.0, parakeet-mlx 0.8.2, mlx 0.33.0, PySide6, unittest, PyInstaller.
 
-**Spec:** `docs/superpowers/specs/2026-12-22-parakeet-design.md`
+**Spec:** `design/2026-12-22-parakeet-design.md`
 
 ## Global Constraints
 

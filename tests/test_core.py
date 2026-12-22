@@ -1712,6 +1712,35 @@ class SpeechEngine(unittest.TestCase):
             self.assertEqual(prelude.engine_kinds({"speech_engine": "parakeet"}), ["int8", "mlx"])
             self.assertEqual(prelude.engine_kinds({"speech_engine": "parakeet", "speech_device": "cpu"}), ["int8"])
 
+    def selftest(self, *args, cfg=None):
+        import app
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch.object(builder, "load_config", return_value=cfg or {}), contextlib.redirect_stdout(out), \
+                self.assertRaises(SystemExit) as end:
+            app._selftest(["app", "--selftest", *args])
+        return end.exception.code, out.getvalue()
+
+    def test_selftest_of_parakeet(self):
+        code, out = self.selftest("parakeet")
+        self.assertEqual(code, 0, out)
+        self.assertIn("selftest: model Parakeet: PRESENT before load", out)
+        self.assertIn("selftest: Parakeet: runs on the CPU", out)
+        self.assertNotIn("base.en", out)
+        self.load_cpu.side_effect = RuntimeError("broken")
+        prelude._models.clear()
+        code, out = self.selftest("parakeet")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED to load (broken)", out)
+
+    def test_selftest_checks_the_engine_of_the_settings(self):
+        _code, out = self.selftest()
+        self.assertIn("selftest: model base.en: PRESENT before load", out)
+        self.assertNotIn("Parakeet", out)
+        _code, out = self.selftest(cfg={"speech_engine": "parakeet"})
+        self.assertIn("selftest: Parakeet: runs on", out)
+
     def test_the_searches_use_the_engine_of_the_settings(self):
         cfg = {"speech_engine": "parakeet"}
         used = []
@@ -2361,6 +2390,137 @@ class Windows(unittest.TestCase):
         w = songs_window.SongsPage(self.csv, [self.dir.name])
         self.addCleanup(w.shutdown)
         return w
+
+    # ---- Settings: Whisper or Parakeet, and where it runs ----
+    def speech_form(self, cfg, supported=True):
+        """The Settings page with these speech settings (on a made-up Windows PC, unless supported=False)."""
+        import gpu
+        for p in (mock.patch.object(gpu, "supported", return_value=supported),
+                  mock.patch.object(gpu, "driver", return_value=(1, 13010)),
+                  mock.patch.object(gpu, "installed", side_effect=lambda pack=None: self.pack_here),
+                  mock.patch.object(prelude, "_models_dir", return_value=self.dir.name)):
+            p.start()
+            self.addCleanup(p.stop)
+        base = {"broadcast_name": "Church Radio", "target_minutes": 60, "tolerance_seconds": 30}
+        w = setup_wizard.SettingsForm({**base, **cfg})
+        self.addCleanup(w.deleteLater)
+        return w
+
+    pack_here = False
+
+    def choose(self, box, value):
+        box.setCurrentIndex(box.findData(value))
+        box.activated.emit(box.currentIndex())
+
+    def test_speech_choice_is_saved(self):
+        w = self.speech_form({"speech_device": "cpu"})
+        self.assertEqual((w.engine.currentText(), w.device.currentText()), ("Whisper (the usual)", "The processor"))
+        c = w.collect()
+        self.assertEqual((c["speech_engine"], c["speech_device"]), ("whisper", "cpu"))
+        self.choose(w.engine, "parakeet")
+        self.choose(w.device, "nvidia")
+        c = w.collect()
+        self.assertEqual((c["speech_engine"], c["speech_device"]), ("parakeet", "nvidia"))
+        self.assertEqual([w.engine.itemData(i) for i in range(w.engine.count())], ["whisper", "parakeet"])
+
+    def test_choosing_the_card_asks_again_about_its_pack(self):
+        answered = {"speech_engine": "parakeet", "gpu_offer_parakeet": "never", "gpu_offer": "never"}
+        w = self.speech_form(answered)
+        self.assertEqual(w.collect()["gpu_offer_parakeet"], "never")  # nothing changed here
+        self.choose(w.device, "nvidia")
+        c = w.collect()
+        self.assertNotIn("gpu_offer_parakeet", c)
+        self.assertEqual(c["gpu_offer"], "never")
+
+    def test_run_on_is_for_windows(self):
+        w = self.speech_form({"speech_device": "cpu"}, supported=False)
+        self.assertTrue(w.device_row.isHidden())
+        self.assertEqual(w.collect()["speech_device"], "cpu")  # kept as it was
+
+    def test_download_sizes(self):
+        para = {"speech_engine": "parakeet"}
+        self.speech_form({}, supported=True)
+        with mock.patch.object(parakeet, "mlx_supported", return_value=False):
+            self.assertEqual(setup_wizard.models_mb({}), 620)
+            self.assertEqual(setup_wizard.models_mb(para), 646)
+            self.pack_here = True
+            self.assertEqual(setup_wizard.models_mb(para), 2075)
+            self.pack_here = False
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True):
+            self.assertEqual(setup_wizard.models_mb(para), 3118)
+
+    def test_the_choice_shows_what_must_be_downloaded(self):
+        w = self.speech_form({})
+        ready = {"whisper": True, "parakeet": False}
+        with mock.patch.object(prelude, "speech_ready", side_effect=lambda c: ready[prelude.engine_of(c)]), \
+                mock.patch.object(parakeet, "mlx_supported", return_value=False):
+            w.show_models()
+            self.assertIn("already on this PC", w.model_note.text())
+            self.assertFalse(w.dl_btn.isEnabled())
+            self.choose(w.engine, "parakeet")
+            self.assertIn("646 MB", w.model_note.text())
+            self.assertTrue(w.dl_btn.isEnabled())
+            self.assertIn("listens again", w.speech_note.text())
+
+    def test_an_old_driver_is_told(self):
+        import gpu
+        w = self.speech_form({"speech_engine": "parakeet"})
+        gpu.driver.return_value = (1, 12080)
+        w.speech_changed()
+        self.assertIn("Update the NVIDIA driver", w.speech_note.text())
+
+    def test_download_fetches_the_chosen_engine(self):
+        w = self.speech_form({"speech_engine": "parakeet"})
+        with mock.patch.object(prelude, "fetch_speech") as fetch, \
+                mock.patch.object(prelude, "speech_ready", return_value=True):
+            w.start_download()
+            w.download["thread"].join(5)
+            w.watch_download()
+        self.assertEqual(fetch.call_args.args[0]["speech_engine"], "parakeet")
+        self.assertIn("already on this PC", w.model_note.text())
+
+    def test_the_offer_names_the_pack_of_the_engine(self):
+        import gpu
+        banner = mainwindow.GpuBanner(lambda: None, lambda: None, lambda v: None)
+        self.addCleanup(banner.deleteLater)
+        banner.offer()
+        self.assertIn("cuBLAS", banner.sub.text())
+        self.assertEqual(banner.get_btn.text(), "Download (568 MB)")
+        banner.offer(gpu.PARAKEET_PACK)
+        self.assertNotIn("cuBLAS", banner.sub.text())
+        self.assertIn("1,429 MB", banner.sub.text())  # the model for the card comes on top
+        self.assertEqual(banner.get_btn.text(), "Download (1,168 MB)")
+
+    def test_the_offered_pack_is_the_one_downloaded_and_answered(self):
+        import gpu
+        window = mainwindow.MainWindow()
+        self.addCleanup(window.close)
+        saved = {}
+        with mock.patch.object(builder, "load_config", return_value={"speech_engine": "parakeet"}), \
+                mock.patch.object(builder, "save_config", side_effect=saved.update), \
+                mock.patch.object(gpu, "download") as get, mock.patch.object(prelude, "fetch_speech") as fetch:
+            window.gpu_told("gpu-due", (True, gpu.PARAKEET_PACK))
+            window.answer_gpu_offer("never")
+            window.get_gpu_pack()
+            for _ in range(100):
+                time.sleep(0.02)
+                window.poll() if hasattr(window, "poll") else self.app.processEvents()
+                if fetch.called:
+                    break
+        self.assertEqual(saved.get("gpu_offer_parakeet"), "never")
+        self.assertNotIn("gpu_offer", saved)
+        self.assertIs(get.call_args.kwargs["pack"], gpu.PARAKEET_PACK)
+        fetch.assert_called_once()  # and the model for the card
+
+    def test_after_the_pack_the_app_may_have_to_start_again(self):
+        import gpu
+        window = mainwindow.MainWindow()
+        self.addCleanup(window.close)
+        window.gpu_banner.offer(gpu.PARAKEET_PACK)
+        for loaded, want in ((True, "Start the app again"), (False, "will be used")):
+            with mock.patch.object(gpu, "must_start_again", return_value=loaded):
+                window.gpu_told("gpu-done", "")
+            self.assertIn(want, window.gpu_banner.head.text())
 
     def test_theme(self):
         ui.apply_theme(self.app, "dark")

@@ -26,7 +26,22 @@ import ui
 AUDIO = "Audio files (*.mp3 *.wav *.m4a *.flac *.ogg *.wma *.aac);;All files (*)"
 HOLIDAY_LABELS = {"memorial": "Memorial Day", "independence": "Independence Day (July 4)",
                   "veterans": "Veterans Day", "labor": "Labor Day"}
-MODELS_MB = 620  # base.en + small.en, about
+MODELS_MB = 620  # Whisper's base.en + small.en, about
+# The speech recognition (speech_engine and speech_device in config.json).
+ENGINES = (("whisper", "Whisper (the usual)"), ("parakeet", "Parakeet, by NVIDIA (new: faster, less tried)"))
+DEVICES = (("auto", "Automatic"), ("cpu", "The processor"), ("nvidia", "The NVIDIA graphics card"))
+
+
+def models_mb(cfg, missing=False):
+    """How large the chosen engine's models are (missing: only what is not on this computer), in MB."""
+    if prelude.engine_of(cfg) != "parakeet":
+        return MODELS_MB
+    import parakeet
+    kinds = prelude.engine_kinds(cfg)
+    if missing:
+        folder = prelude._models_dir(cfg.get("models_folder", ""))
+        kinds = [k for k in kinds if not parakeet.model_dir(folder, k)]
+    return parakeet.size_mb(kinds)
 
 
 def folder_size_mb(folder):
@@ -34,7 +49,8 @@ def folder_size_mb(folder):
     for root, _dirs, files in os.walk(folder):
         for f in files:
             try:
-                total += os.path.getsize(os.path.join(root, f))
+                if not os.path.islink(os.path.join(root, f)):  # a link to a file that is counted already
+                    total += os.path.getsize(os.path.join(root, f))
             except OSError:
                 pass
     return total / 1e6
@@ -201,7 +217,7 @@ class SettingsForm(QWidget):
         c.update(end_after_seconds=after, end_answer_pad=pad, check_updates=self.check_updates.isChecked())
         c["loudness_lufs"] = self.loudness.currentData()
         c["cue_sheet"] = self.cue_sheet.isChecked()
-        c["speech_device"] = "auto" if self.use_gpu.isChecked() else "cpu"
+        c = self.speech_cfg(c)
         c.update(broadcast_name=name, target_minutes=minutes, tolerance_seconds=tol,
                  date_format=self.date_format.currentData() or builder.DATE_FORMAT,
                  output_folder=self.output.text().strip(), intro=intro,
@@ -486,13 +502,33 @@ class SettingsForm(QWidget):
         self.body.addWidget(box)
 
     def page_models(self):
-        self.heading("Speech models", f"The app uses two speech-recognition models (about {MODELS_MB} MB) "
-                     "to find the start and end of the service. They download once and are then used "
-                     "offline. Download them now, or they download during the first build.")
+        self.heading("Speech models", "The app listens to the recording to find the start and end of the "
+                     "service. The models for it download once and are then used offline. Download them now, "
+                     "or they download during the first build.")
+        self.engine = QComboBox()
+        for value, text in ENGINES:
+            self.engine.addItem(text, value)
+        self.engine.setCurrentIndex(self.engine.findData(prelude.engine_of(self.cfg)))
+        self.row("Speech recognition:", self.engine, width=380)
+        self.device = QComboBox()
+        for value, text in DEVICES:
+            self.device.addItem(text, value)
+        device = str(self.cfg.get("speech_device", "auto")).lower()
+        self.device.setCurrentIndex(max(0, self.device.findData(device)))
+        # A holder, so that the whole line can be hidden: only Windows has a choice.
+        body, self.device_row = self.body, QWidget()
+        self.body = QVBoxLayout(self.device_row)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(8)
+        self.row("Run on:", self.device, "Automatic = the NVIDIA card, once set up", width=260)
+        self.body = body
+        self.body.addWidget(self.device_row)
+        self.device_row.setVisible(gpu.supported())
+        self.speech_note = ui.label("", "sub", wrap=True)
+        self.body.addWidget(self.speech_note)
         self.model_note = ui.label("", wrap=True)
         self.body.addWidget(self.model_note)
         self.bar = QProgressBar()
-        self.bar.setRange(0, MODELS_MB)
         self.bar.setTextVisible(False)
         self.bar.setMaximumWidth(500)
         self.body.addWidget(self.bar)
@@ -501,40 +537,71 @@ class SettingsForm(QWidget):
         line.addWidget(self.dl_btn)
         line.addStretch()
         self.body.addLayout(line)
-        # The NVIDIA speed-up pack (gpu.py): offered by the main window; here it can be turned off.
-        self.use_gpu = QCheckBox("Use the NVIDIA graphics card when it is set up (2 to 5 times faster)")
-        self.use_gpu.setChecked(gpu.wanted(self.cfg))
-        self.gpu_note = ui.label("NVIDIA's cuBLAS is on this PC." if gpu.installed() else
-                                 "NVIDIA's cuBLAS is not on this PC. The app offers it when it finds an "
-                                 "NVIDIA card.", "sub", wrap=True)
-        for w in (self.use_gpu, self.gpu_note):
-            w.setVisible(gpu.supported())
-            self.body.addWidget(w)
+        for box in (self.engine, self.device):
+            box.activated.connect(self.speech_changed)
+        self.explain_speech()
+
+    def speech_cfg(self, cfg=None):
+        """These settings with the speech recognition as chosen now. If it was changed, the offer of
+        its NVIDIA pack is made again, whatever was answered before."""
+        c = dict(self.cfg if cfg is None else cfg)
+        before = prelude.engine_of(c), str(c.get("speech_device", "auto")).lower()
+        c["speech_engine"], c["speech_device"] = now = self.engine.currentData(), self.device.currentData()
+        if now != before and gpu.wanted(c):
+            c.pop(gpu.pack_for(c).offer_key, None)
+        return c
+
+    def speech_changed(self, *_index):
+        """Whisper or Parakeet, or where it runs, was changed: what does that need?"""
+        self.explain_speech()
+        if self.download and not self.download["thread"].is_alive():
+            self.download = None  # how the last download went was about the choice before
+        self.show_models()
+
+    def explain_speech(self):
+        cfg, notes = self.speech_cfg(), []
+        if prelude.engine_of(cfg) == "parakeet":
+            notes.append("The cuts you made by hand are kept. For other recordings the app listens again.")
+        if gpu.supported() and gpu.wanted(cfg):
+            pack = gpu.pack_for(cfg)
+            if gpu.driver_too_old(cfg):
+                notes.append("Your NVIDIA driver is too old for Parakeet. Update the NVIDIA driver to use the card.")
+            elif gpu.installed(pack):
+                notes.append(f"{pack.name}: on this PC.")
+            else:
+                notes.append(f"{pack.name}: not on this PC. If it finds an NVIDIA card, the app offers "
+                             f"the download ({pack.download_mb:,} MB) on the Broadcast page after you save.")
+        self.speech_note.setText("\n".join(notes))
+        self.speech_note.setVisible(bool(notes))
 
     def show_models(self):
         """When the page is shown: are the models here already?"""
         if self.download and self.download["thread"].is_alive():
             return  # watch_download is keeping the page up to date
+        cfg = self.speech_cfg()
         try:
             folder = self.models_folder = prelude._models_dir(self.cfg.get("models_folder", ""))
+            ready = prelude.speech_ready(cfg)
         except OSError as e:
             self.model_note.setText(f"The models folder cannot be used: {e}")
             self.dl_btn.setEnabled(False)
             return
-        ready = all(prelude._model_ready(folder, m) for m in (prelude.MODEL_NAME, prelude.END_MODEL_NAME))
         if not (self.download and self.download["error"]):
             self.model_note.setText("The models are already on this PC." if ready else
-                                    f"Not downloaded yet. They go to {folder}")
-        self.bar.setValue(MODELS_MB if ready else 0)
+                                    f"Not downloaded yet: about {models_mb(cfg, missing=True):,} MB. "
+                                    f"They go to {folder}")
+        self.bar.setRange(0, 1)
+        self.bar.setValue(int(ready))
         self.dl_btn.setEnabled(not ready)
 
     def start_download(self):
-        state = {"error": None}
+        cfg = self.speech_cfg()
+        folder = self.models_folder = prelude._models_dir(cfg.get("models_folder", ""))
+        state = {"error": None, "mb": models_mb(cfg, missing=True), "before": folder_size_mb(folder)}
 
         def work():
             try:
-                for m in (prelude.MODEL_NAME, prelude.END_MODEL_NAME):
-                    prelude._get_model(self.cfg.get("models_folder", ""), m)
+                prelude.fetch_speech(cfg)
             except Exception as e:  # noqa: BLE001
                 state["error"] = str(e)
 
@@ -545,20 +612,20 @@ class SettingsForm(QWidget):
         self.watch_download()
 
     def watch_download(self):
-        if self.closed:
+        if self.closed or not self.download:
             return
         if self.download["thread"].is_alive():
-            mb = folder_size_mb(self.models_folder)
-            self.bar.setValue(int(min(mb, MODELS_MB * 0.99)))
-            self.model_note.setText(f"Downloading ... {mb:.0f} MB of about {MODELS_MB} MB")
+            mb = max(0.0, folder_size_mb(self.models_folder) - self.download["before"])
+            self.bar.setRange(0, self.download["mb"])
+            self.bar.setValue(int(min(mb, self.download["mb"] * 0.99)))
+            self.model_note.setText(f"Downloading ... {mb:,.0f} MB of about {self.download['mb']:,} MB")
             QTimer.singleShot(700, self.watch_download)
         elif self.download["error"]:
             self.model_note.setText(f"Download failed: {self.download['error']}\n"
                                     "Check the internet connection and try again.")
             self.dl_btn.setEnabled(True)
         else:
-            self.bar.setValue(MODELS_MB)
-            self.model_note.setText("The models are on this PC. They are used offline from now on.")
+            self.show_models()  # (another choice may have been made meanwhile)
 
     def page_done(self):
         """The last page: made empty, and filled in by fill_done each time it is shown."""

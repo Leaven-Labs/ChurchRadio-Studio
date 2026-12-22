@@ -1,7 +1,8 @@
 # What the program needs, each at one exact version, so every build uses the same code.
 # Asked for directly: PySide6-Essentials, numpy, faster-whisper, onnx-asr, churchyear, and on a Mac
-# parakeet-mlx. The rest is what those need. churchyear (Leaven Labs, MIT, no dependencies of its own) comes from GitHub at its v1.0.0
-# commit because it isn't on PyPI yet; Dependabot doesn't update it, so change the commit by hand.
+# parakeet-mlx. The rest is what those need. churchyear (Leaven Labs, MIT, no dependencies of its
+# own) comes from GitHub at its v1.0.0 commit because it isn't on PyPI yet; Dependabot doesn't update
+# it, so change the commit by hand.
 # The lines with "sys_platform" are only installed on that system; keep them (the file serves
 # Windows, Mac and Linux). Dependabot (.github/dependabot.yml) proposes newer versions.
 # To work the whole list out again:

@@ -365,6 +365,12 @@ def ready(cfg):
     return not why_not(cfg)
 
 
+def must_start_again(pack):
+    """True if Parakeet's pack cannot be used in this run of the app: Whisper or the program's own
+    onnxruntime was loaded before (see the top of the file)."""
+    return pack is PARAKEET_PACK and ("ctranslate2" in sys.modules or "onnxruntime" in sys.modules)
+
+
 def _fail(pack, why, log):
     _failed[pack.folder_name] = why
     if log:
@@ -397,7 +403,7 @@ def load_parakeet(path, log=None):
     """Parakeet's "fp16" files at `path` on the NVIDIA card (a parakeet.Listener), tried on a second
     of silence, or None if anything fails: the caller then uses the processor. Logged once."""
     pack = PARAKEET_PACK
-    if "ctranslate2" in sys.modules or "onnxruntime" in sys.modules:
+    if must_start_again(pack):
         _fail(pack, AGAIN, log)
         return None
     d = folder(pack)

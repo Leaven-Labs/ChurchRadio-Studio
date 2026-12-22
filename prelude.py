@@ -422,6 +422,7 @@ def speech_threads():
     return max(1, min(physical_cores() or logical, logical - 1))
 
 
+_said = set()  # why the card is not used: each reason is logged once
 _speech_device = ["auto", None]  # the setting ("auto" or "cpu") and what it chose ("cuda", "cpu" or None)
 _model_on = {}                     # model name -> "cuda" or "cpu"
 
@@ -458,14 +459,17 @@ def set_speech_device(setting="auto"):
 def _device():
     if _speech_device[1] is None:
         import gpu
-        _speech_device[1] = "cuda" if gpu.ready({"speech_device": _speech_device[0]}) else "cpu"
+        cfg = {"speech_engine": speech_engine(), "speech_device": _speech_device[0]}
+        _speech_device[1] = "cuda" if gpu.ready(cfg) else "cpu"
     return _speech_device[1]
 
 
 def engine_kinds(cfg):
     """The kinds of Parakeet's files (parakeet.FILES) this computer needs. The processor's always:
     it is what runs if anything else fails, also without internet."""
-    return ["int8"]
+    import gpu
+    card = gpu.supported() and gpu.wanted(cfg) and gpu.installed(gpu.PARAKEET_PACK)
+    return ["int8"] + (["fp16"] if card else [])
 
 
 def speech_ready(cfg):
@@ -492,19 +496,54 @@ def fetch_speech(cfg, log=None):
         _get_model(cfg.get("models_folder", ""), name, log=log)
 
 
-def _get_parakeet(models_folder="", log=None):
-    """Parakeet, ready to listen: one model for every search. Downloaded on first use."""
+def _parakeet_on(device, folder, log):
+    """(Parakeet on this device, its files), or (None, None) if it does not work there: "cuda" is
+    tried, "cpu" must work (its files are downloaded if they are not here)."""
     import parakeet
+    if device == "cpu":
+        path = parakeet.model_dir(folder, "int8") or parakeet.download(folder, "int8", log=log)
+        return parakeet.load_cpu(path, speech_threads()), path
+    import gpu
+    try:
+        path = parakeet.model_dir(folder, "fp16") or parakeet.download(folder, "fp16", log=log)
+    except parakeet.ParakeetError as e:
+        if log:
+            log(f"{e} The speech recognition runs on the CPU.")
+        return None, None
+    return gpu.load_parakeet(path, log), path
+
+
+def _get_parakeet(models_folder="", log=None):
+    """Parakeet, ready to listen: one model for every search. Downloaded on first use. On the NVIDIA
+    card or the CPU, as _get_model does."""
     key = "parakeet"
     with _model_lock:
-        if key not in _models:
-            folder = _models_dir(models_folder)
-            path = parakeet.model_dir(folder, "int8") or parakeet.download(folder, "int8", log=log)
-            _models[key] = parakeet.load_cpu(path, speech_threads())
-            _model_on[key] = "cpu"
-            if log:
-                log(f"Model Parakeet: loaded from {path} (runs on the CPU, {speech_threads()} threads)")
-    return _models[key]
+        want = _device()
+        if want == "cpu" and _speech_device[0] == "nvidia":
+            _say_why_no_card(log)
+        if key in _models and _model_on.get(key, want) == want:
+            return _models[key]
+        folder = _models_dir(models_folder)
+        model, path = _parakeet_on(want, folder, log)
+        if model is None:  # until the settings are taken again (set_speech), or for good (gpu._failed)
+            want = _speech_device[1] = "cpu"
+            if key in _models and _model_on[key] == want:
+                return _models[key]
+            model, path = _parakeet_on(want, folder, log)
+        _models[key], _model_on[key] = model, want
+        if log:
+            on = "the NVIDIA card" if want == "cuda" else f"the CPU, {speech_threads()} threads"
+            log(f"Model Parakeet: loaded from {path} (runs on {on})")
+    return model
+
+
+def _say_why_no_card(log):
+    """speech_device "nvidia": say once why the card is not used."""
+    import gpu
+    why = gpu.why_not({"speech_engine": speech_engine(), "speech_device": _speech_device[0]})
+    if why and log and why not in _said and why not in gpu._failed.values():  # a failure is logged already
+        _said.add(why)
+        log(f"The NVIDIA card is not used: {why}. The speech recognition runs on the CPU.")
 
 
 def _get_model(models_folder="", name=MODEL_NAME, log=None):
@@ -527,6 +566,8 @@ def _get_model(models_folder="", name=MODEL_NAME, log=None):
     if name not in _models or (name in _model_on and _model_on[name] != (_device() if path else "cpu")):
         with _model_lock:
             want = _device() if path else "cpu"  # a model being downloaded is loaded on the CPU
+            if want == "cpu" and _speech_device[0] == "nvidia":
+                _say_why_no_card(log)
             if name not in _models or (name in _model_on and _model_on[name] != want):
                 try:
                     from faster_whisper import WhisperModel

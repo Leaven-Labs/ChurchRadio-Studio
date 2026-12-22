@@ -380,7 +380,7 @@ class GpuBanner(QFrame):
         texts.addWidget(self.head)
         texts.addWidget(self.sub)
         row.addLayout(texts, 1)
-        self.get_btn = QPushButton(f"Download ({gpu.DOWNLOAD_MB} MB)")
+        self.get_btn = QPushButton(f"Download ({gpu.WHISPER_PACK.download_mb} MB)")
         self.later_btn, self.never_btn = QPushButton("Not now"), QPushButton("Don't ask again")
         self.cancel_btn, self.close_btn = QPushButton("Cancel"), QPushButton("Close")
         ui.primary(self.get_btn)
@@ -411,7 +411,7 @@ class GpuBanner(QFrame):
     def offer(self):
         self.lay_out("Make listening faster with your NVIDIA card",
                      "This computer has an NVIDIA graphics card. With NVIDIA's free cuBLAS library "
-                     f"({gpu.DOWNLOAD_MB} MB to download, {gpu.DISK_MB} MB on disk) the app finds the start "
+                     f"({gpu.WHISPER_PACK.download_mb} MB to download, {gpu.WHISPER_PACK.disk_mb} MB on disk) the app finds the start "
                      "and end of the service about 2 to 5 times faster. It is downloaded once and kept "
                      "through updates. If the card ever fails, the app listens on the processor as before.",
                      (self.get_btn, self.later_btn, self.never_btn))
@@ -1769,7 +1769,7 @@ def uitest():
         window.update_banner.offer(updates.release_info({"tag_name": "v9.9.9", "body": "## What's new\n- **More.**"}),
                                    theme == "dark")
         if theme == "dark":
-            window.gpu_banner.downloading(123_000_000, gpu.WHEEL_BYTES)
+            window.gpu_banner.downloading(123_000_000, 567544208)
         else:
             window.gpu_banner.offer()
         window.result.show_result("Church Radio 2026-11-15.mp3", 3600.0, "Too long." if theme == "dark" else None)

@@ -167,10 +167,13 @@ class Listener:
             at += step
 
 
-def _onnx_listener(path, quantization, options, providers):
+def _onnx_model(path, quantization, options, providers):
     import onnx_asr
-    model = onnx_asr.load_model(MODEL, path, quantization=quantization, sess_options=options,
-                                providers=providers).with_timestamps()
+    return onnx_asr.load_model(MODEL, path, quantization=quantization, sess_options=options,
+                               providers=providers).with_timestamps()
+
+
+def _onnx_listener(model):
 
     def hear(piece):
         r = model.recognize(piece, sample_rate=RATE)
@@ -185,4 +188,22 @@ def load_cpu(path, threads):
     import onnxruntime
     options = onnxruntime.SessionOptions()
     options.intra_op_num_threads = threads
-    return _onnx_listener(path, "int8", options, ["CPUExecutionProvider"])
+    return _onnx_listener(_onnx_model(path, "int8", options, ["CPUExecutionProvider"]))
+
+
+def _try(listener):
+    """Hear one second of silence: that loads all the libraries and runs the whole model once."""
+    import numpy as np
+    listener.hear(np.zeros(RATE, dtype=np.float32))
+    return listener
+
+
+def load_cuda(path):
+    """Parakeet on an NVIDIA card, from the "fp16" files at `path`. Raises if the card does not work.
+    Only for gpu.load_parakeet, which makes the pack's onnxruntime the one that is used."""
+    import onnxruntime
+    model = _onnx_model(path, "fp16", onnxruntime.SessionOptions(), ["CUDAExecutionProvider"])
+    used = model.asr._encoder.get_providers()
+    if used[0] != "CUDAExecutionProvider":  # onnxruntime uses the processor without a word
+        raise ParakeetError(f"onnxruntime chose {used[0]}")
+    return _try(_onnx_listener(model))

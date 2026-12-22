@@ -1018,16 +1018,18 @@ class GpuPack(unittest.TestCase):
         with zipfile.ZipFile(self.wheel, "w") as z:
             for n, data in files.items():
                 z.writestr("nvidia/cublas/bin/" + n, data)
-            z.writestr(gpu.LICENSE[0], "NVIDIA license text")
+            z.writestr("nvidia.dist-info/License.txt", "NVIDIA license text")
         sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
         with open(self.wheel, "rb") as fh:
             wheel = fh.read()
         self.url = "file:" + urllib_request.pathname2url(self.wheel)
+        self.pack = gpu.Pack("NVIDIA's cuBLAS", "nvidia", "gpu_offer", 1, [gpu.Wheel(
+            self.url, len(wheel), sha(wheel), {n: ("nvidia/cublas/bin/" + n, len(d), sha(d))
+                                               for n, d in files.items()},
+            license=("nvidia.dist-info/License.txt", "NVIDIA License.txt"))])
         self.patches = [mock.patch.dict(os.environ, {"CHURCHRADIO_GPU_DIR": self.dir}),
-                        mock.patch.object(gpu, "WHEEL_SHA256", sha(wheel)),
-                        mock.patch.object(gpu, "WHEEL_BYTES", len(wheel)),
-                        mock.patch.object(gpu, "FILES", {n: ("nvidia/cublas/bin/" + n, len(d), sha(d))
-                                                         for n, d in files.items()}),
+                        mock.patch.object(gpu, "WHISPER_PACK", self.pack),
+                        mock.patch.dict(gpu._failed, clear=True),
                         mock.patch.object(gpu, "supported", return_value=True)]
         for p in self.patches:
             p.start()
@@ -1040,35 +1042,36 @@ class GpuPack(unittest.TestCase):
     def test_download_checks_and_puts_the_dlls_in_place(self):
         seen = []
         self.assertFalse(self.gpu.installed())
-        self.gpu.download(lambda got, total: seen.append((got, total)), url=self.url)
+        self.gpu.download(lambda got, total: seen.append((got, total)))
         self.assertTrue(self.gpu.installed())
         self.assertEqual(sorted(os.listdir(self.dir)), ["NVIDIA License.txt", "a.dll", "b.dll"])  # no wheel left
         self.assertFalse(os.path.exists(self.dir + ".part"))
         self.assertEqual(seen[-1][0], seen[-1][1])
 
     def test_a_changed_download_is_not_used(self):
-        with mock.patch.object(self.gpu, "WHEEL_SHA256", "0" * 64):
+        with mock.patch.object(self.pack.wheels[0], "sha256", "0" * 64):
             with self.assertRaises(self.gpu.GpuError):
-                self.gpu.download(url=self.url)
+                self.gpu.download()
         self.assertFalse(os.path.exists(self.dir))
         self.assertFalse(os.path.exists(self.dir + ".part"))
 
     def test_a_changed_dll_is_not_used(self):
-        files = dict(self.gpu.FILES)
+        files = dict(self.pack.wheels[0].files)
         files["b.dll"] = files["b.dll"][:2] + ("1" * 64,)
-        with mock.patch.object(self.gpu, "FILES", files):
+        with mock.patch.object(self.pack.wheels[0], "files", files):
             with self.assertRaises(self.gpu.GpuError):
-                self.gpu.download(url=self.url)
+                self.gpu.download()
         self.assertFalse(os.path.exists(self.dir))
 
     def test_only_the_pinned_address(self):
-        with self.assertRaises(self.gpu.GpuError):
-            self.gpu.download(url="https://example.com/" + self.gpu.WHEEL)
+        with mock.patch.object(self.pack.wheels[0], "url", "https://example.com/fake.whl"):
+            with self.assertRaises(self.gpu.GpuError):
+                self.gpu.download()
 
     def test_cancel_leaves_nothing(self):
         import updates
         with self.assertRaises(updates.Cancelled):
-            self.gpu.download(stopped=lambda: True, url=self.url)
+            self.gpu.download(stopped=lambda: True)
         self.assertFalse(os.path.exists(self.dir + ".part"))
 
     def test_offered_once_per_version_when_a_card_is_here(self):
@@ -1079,7 +1082,7 @@ class GpuPack(unittest.TestCase):
         self.assertFalse(due({"gpu_offer": paths.version()}, cards=1))
         self.assertFalse(due({"gpu_offer": "never"}, cards=1))
         self.assertFalse(due({"speech_device": "cpu"}, cards=1))
-        self.gpu.download(url=self.url)
+        self.gpu.download()
         self.assertFalse(due({}, cards=1))  # already here
 
     def test_the_card_failing_falls_back_to_the_cpu(self):
@@ -1111,6 +1114,281 @@ class GpuPack(unittest.TestCase):
         with mock.patch.object(self.gpu, "card_count", side_effect=AssertionError("asked")):
             self.assertEqual(prelude._device(), "cpu")
         prelude.set_speech_device("auto")
+
+
+class ParakeetPack(unittest.TestCase):
+    """The NVIDIA pack for Parakeet: GPU onnxruntime and CUDA 13, made up small here (no internet)."""
+    CFG = {"speech_engine": "parakeet"}
+
+    def setUp(self):
+        import gpu
+        self.gpu = gpu
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        ort = self.wheel("ort.whl", {
+            "onnxruntime/__init__.py": b"", "onnxruntime/capi/onnxruntime_providers_cuda.dll": b"cuda",
+            "onnxruntime/capi/onnxruntime_providers_tensorrt.dll": b"rt", "onnxruntime/LICENSE": b"MIT",
+            "ort.dist-info/METADATA": b"x"}, package="onnxruntime",
+            leave_out=("onnxruntime_providers_tensorrt.dll",))
+        blas = self.wheel("blas.whl", {"nvidia/cu13/bin/x86_64/cublas64_13.dll": b"blas", "nvidia/other.dll": b"no",
+                                       "blas.dist-info/licenses/LICENSE": b"NVIDIA"},
+                          files={"bin/cublas64_13.dll": ("nvidia/cu13/bin/x86_64/cublas64_13.dll", 4, None)},
+                          license=("blas.dist-info/licenses/LICENSE", "blas License.txt"))
+        self.pack = gpu.Pack("NVIDIA's libraries for Parakeet", "nvidia-parakeet", "gpu_offer_parakeet", 1,
+                             [ort, blas], cuda=13000)
+        self.real = gpu.PARAKEET_PACK
+        self.driver = mock.Mock(return_value=(1, 13010))
+        self.path = list(sys.path)
+        for p in (mock.patch.dict(os.environ, {"CHURCHRADIO_GPU_DIR": os.path.join(self.tmp, "nvidia")}),
+                  mock.patch.object(gpu, "PARAKEET_PACK", self.pack),
+                  mock.patch.dict(gpu._failed, clear=True), mock.patch.object(gpu, "driver", self.driver),
+                  mock.patch.object(gpu, "card_count", side_effect=AssertionError("ctranslate2 asked")),
+                  mock.patch.object(gpu, "supported", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(prelude.set_speech, {})
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), self.path))
+        self.dir = gpu.folder(self.pack)
+
+    def wheel(self, name, inside, **kw):
+        import gpu
+        import hashlib
+        import zipfile
+        path = os.path.join(self.tmp, name)
+        with zipfile.ZipFile(path, "w") as z:
+            for n, data in inside.items():
+                z.writestr(n, data)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return gpu.Wheel("file:" + urllib_request.pathname2url(path), len(data),
+                         hashlib.sha256(data).hexdigest(), **kw)
+
+    def files(self):
+        return sorted(os.path.relpath(os.path.join(d, f), self.dir).replace(os.sep, "/")
+                      for d, _s, fs in os.walk(self.dir) for f in fs)
+
+    def test_parakeet_pack_downloads_every_wheel(self):
+        seen = []
+        self.assertFalse(self.gpu.installed(self.pack))
+        self.gpu.download(lambda got, total: seen.append((got, total)), pack=self.pack)
+        total = sum(w.size for w in self.pack.wheels)
+        self.assertEqual(seen[-1], (total, total))
+        self.assertEqual([g for g, _t in seen], sorted(g for g, _t in seen))
+        self.assertEqual(self.files(), ["bin/cublas64_13.dll", "blas License.txt", "onnxruntime/LICENSE",
+                                        "onnxruntime/__init__.py",
+                                        "onnxruntime/capi/onnxruntime_providers_cuda.dll", "pack.json"])
+        self.assertTrue(self.gpu.installed(self.pack))
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+
+    def test_a_file_gone_or_another_version_is_not_installed(self):
+        self.gpu.download(pack=self.pack)
+        with mock.patch.object(self.pack.wheels[1], "sha256", "f" * 64):  # the app wants a newer pack
+            self.assertFalse(self.gpu.installed(self.pack))
+        os.remove(os.path.join(self.dir, "bin", "cublas64_13.dll"))
+        self.assertFalse(self.gpu.installed(self.pack))
+
+    def test_one_bad_wheel_leaves_nothing(self):
+        with mock.patch.object(self.pack.wheels[-1], "sha256", "0" * 64):
+            with self.assertRaisesRegex(self.gpu.GpuError, "checksum"):
+                self.gpu.download(pack=self.pack)
+        self.assertFalse(os.path.exists(self.dir))
+        self.assertFalse(os.path.exists(self.dir + ".part"))
+
+    def test_the_packs_do_not_touch_each_other(self):
+        other = self.gpu.folder(self.gpu.WHISPER_PACK)
+        self.assertNotEqual(other, self.dir)
+        os.makedirs(other)
+        self.gpu.download(pack=self.pack)
+        self.gpu.remove(self.pack)
+        self.assertFalse(os.path.exists(self.dir))
+        self.assertTrue(os.path.exists(other))
+
+    def test_offer_is_for_the_chosen_engine(self):
+        self.assertIs(self.gpu.pack_for({}), self.gpu.WHISPER_PACK)
+        self.assertIs(self.gpu.pack_for(self.CFG), self.pack)
+        self.assertTrue(self.gpu.offer_due({**self.CFG, "gpu_offer": "never"}))  # that was about cuBLAS
+        self.assertFalse(self.gpu.offer_due({**self.CFG, "gpu_offer_parakeet": "never"}))
+        self.driver.return_value = (0, 0)
+        self.assertFalse(self.gpu.offer_due(self.CFG))
+
+    def test_old_driver_is_not_offered_the_parakeet_pack(self):
+        self.gpu.download(pack=self.pack)
+        self.driver.return_value = (1, 12080)
+        self.assertFalse(self.gpu.ready(self.CFG))
+        self.assertIn("update the NVIDIA driver", self.gpu.why_not(self.CFG))
+        self.driver.return_value = (1, 13000)
+        self.assertTrue(self.gpu.ready(self.CFG))
+        self.gpu.remove(self.pack)
+        self.assertTrue(self.gpu.offer_due(self.CFG))
+        self.driver.return_value = (1, 12080)
+        self.assertFalse(self.gpu.offer_due(self.CFG))
+
+    def test_card_not_used_over_the_other_engine(self):
+        self.gpu.download(pack=self.pack)
+        for loaded in ("ctranslate2", "onnxruntime"):
+            clean = {k: None for k in ("onnx_asr",)}  # importing it would fail
+            with self.subTest(loaded=loaded), mock.patch.dict(sys.modules, clean):
+                for name in ("ctranslate2", "onnxruntime"):
+                    sys.modules.pop(name, None)
+                sys.modules[loaded] = types.ModuleType(loaded)
+                self.gpu._failed.clear()
+                lines = []
+                self.assertIsNone(self.gpu.load_parakeet("/p", lines.append))
+                self.assertEqual(len(lines), 1)
+                self.assertIn("start the app again", lines[0])
+                self.assertEqual(sys.path, self.path)
+                self.assertFalse(self.gpu.ready(self.CFG))  # not tried again in this run
+
+    def fake_ort(self):
+        """A pack whose onnxruntime can be imported, and onnx_asr that gives a model on `providers`."""
+        self.gpu.download(pack=self.pack)
+        model = mock.MagicMock()
+        model.with_timestamps.return_value = model
+        model.recognize.return_value = types.SimpleNamespace(tokens=[" Go"], timestamps=[0.1],
+                                                             end_timestamps=[0.2], logprobs=[0.0])
+        asr = types.ModuleType("onnx_asr")
+        asr.load_model = mock.Mock(return_value=model)
+        p = mock.patch.dict(sys.modules, {"onnx_asr": asr})
+        p.start()
+        self.addCleanup(p.stop)
+        for name in [n for n in sys.modules if n.split(".")[0] in ("onnxruntime", "ctranslate2")]:
+            del sys.modules[name]
+        with open(os.path.join(self.dir, "onnxruntime", "__init__.py"), "w") as f:
+            f.write("preloaded = []\ndef preload_dlls(directory=None): preloaded.append(directory)\n"
+                    "class SessionOptions: pass\n")
+        return model, asr
+
+    def test_the_card_runs_the_onnxruntime_of_the_pack(self):
+        model, asr = self.fake_ort()
+        model.asr._encoder.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        with mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}):
+            got = self.gpu.load_parakeet("/fp16")
+            self.assertIn(os.path.join(self.dir, "bin"), os.environ["PATH"])
+        self.assertIsInstance(got, parakeet.Listener)
+        self.assertTrue(sys.modules["onnxruntime"].__file__.startswith(self.dir))
+        self.assertEqual(sys.modules["onnxruntime"].preloaded, [os.path.join(self.dir, "bin")])
+        self.assertEqual(asr.load_model.call_args.kwargs["quantization"], "fp16")
+        self.assertEqual(asr.load_model.call_args.kwargs["providers"], ["CUDAExecutionProvider"])
+        self.assertEqual(len(model.recognize.call_args.args[0]), 16000)  # tried on a second of silence
+
+    def test_onnxruntime_falling_back_silently_is_noticed(self):
+        model, _asr = self.fake_ort()
+        model.asr._encoder.get_providers.return_value = ["CPUExecutionProvider"]
+        lines = []
+        self.assertIsNone(self.gpu.load_parakeet("/fp16", lines.append))
+        self.assertIn("could not be used", lines[0])
+        self.assertIn("onnxruntime", sys.modules)  # kept: the processor's model runs on it now
+
+    def test_a_pack_that_cannot_be_imported_makes_way_for_the_bundled_one(self):
+        self.fake_ort()
+        with open(os.path.join(self.dir, "onnxruntime", "__init__.py"), "w") as f:
+            f.write("raise ImportError('a DLL is missing')")
+        self.assertIsNone(self.gpu.load_parakeet("/fp16"))
+        self.assertEqual(sys.path, self.path)
+        import onnxruntime
+        self.assertFalse(onnxruntime.__file__.startswith(self.dir))
+
+    def with_models(self, load=None):
+        """prelude with the pack in place and made-up models; returns the processor's load."""
+        self.gpu.download(pack=self.pack)
+        cpu = mock.Mock(return_value="on the processor")
+        for p in (mock.patch.object(prelude, "_models_dir", return_value=self.tmp),
+                  mock.patch.object(parakeet, "model_dir", side_effect=lambda f, k: os.path.join(f, k)),
+                  mock.patch.object(parakeet, "load_cpu", cpu),
+                  mock.patch.object(self.gpu, "load_parakeet", load), mock.patch.object(prelude, "_said", set()),
+                  mock.patch.dict(prelude._models, clear=True), mock.patch.dict(prelude._model_on, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        return cpu
+
+    def test_the_card_is_used_when_it_works(self):
+        load = mock.Mock(return_value="on the card")
+        cpu = self.with_models(load)
+        prelude.set_speech(self.CFG)
+        lines = []
+        self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "on the card")
+        prelude.set_speech(self.CFG)
+        self.assertEqual(prelude._get_model("", "small.en", log=lines.append), "on the card")
+        load.assert_called_once()
+        self.assertEqual(load.call_args.args[0], os.path.join(self.tmp, "fp16"))
+        cpu.assert_not_called()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("(runs on the NVIDIA card)", lines[0])
+
+    def test_parakeet_card_fails_then_processor(self):
+        def fails(path, log=None):
+            self.gpu._failed["nvidia-parakeet"] = "no memory"
+        load = mock.Mock(side_effect=fails)
+        cpu = self.with_models(load)
+        for _ in range(2):
+            prelude.set_speech(self.CFG)
+            self.assertEqual(prelude._get_model("", "base.en"), "on the processor")
+        load.assert_called_once()
+        cpu.assert_called_once()
+        self.assertEqual(cpu.call_args.args[0], os.path.join(self.tmp, "int8"))
+
+    def test_no_internet_for_the_cards_model_means_the_processor(self):
+        load = mock.Mock()
+        self.with_models(load)
+        parakeet.model_dir.side_effect = lambda f, k: os.path.join(f, k) if k == "int8" else None
+        prelude.set_speech(self.CFG)
+        lines = []
+        with mock.patch.object(parakeet, "download", side_effect=parakeet.ParakeetError("no internet")):
+            self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "on the processor")
+        load.assert_not_called()
+        self.assertIn("no internet", lines[0])
+
+    def test_the_files_needed(self):
+        self.assertEqual(prelude.engine_kinds(self.CFG), ["int8"])
+        self.gpu.download(pack=self.pack)
+        self.assertEqual(prelude.engine_kinds(self.CFG), ["int8", "fp16"])
+        self.assertEqual(prelude.engine_kinds({**self.CFG, "speech_device": "cpu"}), ["int8"])
+
+    def test_nvidia_setting_says_why(self):
+        self.with_models(mock.Mock())
+        self.gpu.remove(self.pack)
+        for device, told in (("auto", 0), ("nvidia", 1)):
+            prelude._models.clear()
+            lines = []
+            for _ in range(2):
+                prelude.set_speech({**self.CFG, "speech_device": device})
+                self.assertEqual(prelude._get_model("", "base.en", log=lines.append), "on the processor")
+            self.assertEqual(sum("NVIDIA card is not used" in l for l in lines), told, lines)
+
+    def test_whisper_is_not_put_on_the_card_after_parakeet(self):
+        """The other way round: the pack's CUDA 13 libraries are in this run of the app already."""
+        model, _asr = self.fake_ort()
+        model.asr._encoder.get_providers.return_value = ["CUDAExecutionProvider"]
+        self.assertTrue(self.gpu.load_parakeet("/fp16"))
+        lines = []
+        with mock.patch.dict(sys.modules, {"faster_whisper": None}):
+            self.assertIsNone(self.gpu.load("/whisper", lines.append))
+        self.assertIn("start the app again", lines[0])
+
+    def test_nvidia_setting_says_why_for_whisper_too(self):
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = mock.Mock()
+        self.with_models(mock.Mock())
+        prelude.set_speech({"speech_device": "nvidia"})
+        lines = []
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake}), \
+                mock.patch.object(self.gpu, "installed", return_value=False), \
+                mock.patch.object(prelude, "_model_path", return_value=self.tmp):
+            prelude._get_model("", "base.en", log=lines.append)
+            prelude._get_model("", "small.en", log=lines.append)
+        self.assertEqual(sum("NVIDIA card is not used" in l for l in lines), 1, lines)
+
+    def test_the_real_pack(self):
+        pack = self.real
+        self.assertEqual(pack.download_mb, 1168)
+        self.assertEqual(len(pack.wheels), 6)
+        for w in pack.wheels:
+            self.assertTrue(w.url.startswith("https://files.pythonhosted.org/packages/"))
+            self.assertRegex(w.sha256, "^[0-9a-f]{64}$")
+        with open(os.path.join(os.path.dirname(self.gpu.__file__), "requirements.txt"), encoding="utf-8") as f:
+            ort = next(l.strip() for l in f if l.startswith("onnxruntime=="))
+        self.assertIn("onnxruntime_gpu-" + ort.split("==")[1] + "-cp312", pack.wheels[0].url)  # must move together
 
 
 class Parakeet(unittest.TestCase):

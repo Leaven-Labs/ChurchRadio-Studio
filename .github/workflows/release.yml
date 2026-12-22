@@ -211,9 +211,15 @@ jobs:
           if ($o2 -notmatch "selftest: OK") { throw "Selftest run 2 failed." }
 
           Write-Host "=== Parakeet (--selftest parakeet: downloads its model once) ==="
+          # First as Explorer and Task Scheduler start it: with no console the program has no stdout and
+          # stderr, and what writes to them fails. This run downloads the model.
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "parakeet" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Host "Without a console it failed (exit code $($p.ExitCode)); the same with one:" }
+          $noConsole = $p.ExitCode
           $o3 = (& $exe --selftest parakeet 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
           Write-Host $o3
           if ($o3 -notmatch "selftest: OK" -or $o3 -notmatch "selftest: Parakeet: runs on") { throw "Parakeet does not work." }
+          if ($noConsole -ne 0 -or $o3 -match "MISSING before load") { throw "Parakeet does not download without a console." }
 
           Write-Host "=== Window test (--uitest: every window is made once, off screen) ==="
           $ui = (& $exe --uitest 2>&1 | ForEach-Object { [string]$_ }) -join "`n"

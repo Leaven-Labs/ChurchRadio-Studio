@@ -161,6 +161,13 @@ item. Remove it from this file once it is built.
   - MLX: the audio must be float32 (bfloat16 fails); all work in one thread; and that thread's streams
     are cleared at exit (`parakeet._OneThread`, `_put_away`), or the program ends with an abort and a
     finished `--build` looks failed.
+  - Now and then the model gives **no words at all** for 30 s of clear speech (2 of 101 windows of read
+    speech; int8 and fp16 alike), and hears them if the piece begins 0.3 s later. So `Listener._words`
+    hears a piece with sound but no words once more. Do not take that out.
+  - The installed Windows program has no stdout or stderr: a progress bar (tqdm) fails there. CI runs
+    `--selftest parakeet` once without a console for this.
+  - The processor's files are always fetched too (the fallback of a build without internet). Downloads
+    hold a lock per kind of file, not `_model_lock`, so Whisper goes on and Cancel works.
   - PyInstaller: onnx-asr needs its metadata, MLX the hidden import `mlx.__array_api_info`.
   - Measured on 8.6 min of LibriSpeech over organ-like sound, 3 threads, not a real service: Parakeet
     20 s, 96 % of normal and 95 % of quiet words, none made up; Whisper `small.en` 98 s, 94 %, 70 %, 5

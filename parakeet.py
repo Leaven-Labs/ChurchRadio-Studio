@@ -25,6 +25,7 @@ from concurrent.futures import Future
 RATE = 16000
 PIECE_SEC = 30.0     # long audio is heard in pieces ...
 OVERLAP_SEC = 5.0    # ... that overlap, so a word on the border is heard whole
+AGAIN_SEC = 0.3      # silence put before a piece that is heard a second time (Listener._words)
 MIN_SEC = 0.1        # shorter audio has no word in it (and is too short for the model)
 
 MODEL = "nemo-parakeet-tdt-0.6b-v2"  # onnx-asr's name for it
@@ -108,6 +109,12 @@ def _sha256(path):
 def download(folder, kind, log=None):
     """Download this kind of the model into `folder` and check it. Returns its folder."""
     from huggingface_hub import snapshot_download
+    from tqdm.auto import tqdm
+
+    class NoBar(tqdm):  # the installed Windows program has no stderr, and a progress bar fails there
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **{**kwargs, "disable": True})
+
     repo, revision, files = FILES[kind]
     d = _snapshot(folder, kind)
     if log:
@@ -116,7 +123,8 @@ def download(folder, kind, log=None):
         if _bad(os.path.join(d, name), size):
             _delete(os.path.join(d, name))  # half a file from an earlier try
     try:
-        snapshot_download(repo, revision=revision, cache_dir=folder, allow_patterns=list(files))
+        snapshot_download(repo, revision=revision, cache_dir=folder, allow_patterns=list(files),
+                          tqdm_class=NoBar)
     except Exception as e:  # noqa: BLE001  the network, the disk: said in plain words
         raise ParakeetError(f"Could not download Parakeet ({e}). Check the internet connection and the "
                             "space on the disk, or choose Whisper in Settings.") from e
@@ -157,13 +165,25 @@ class Listener:
         has found its words stops the listening."""
         return self._segments(audio), None
 
+    def _words(self, piece):
+        """The words of one piece. Now and then the model gives nothing at all for 30 s of clear speech
+        (2 of 101 windows of read speech), and hears it all when it begins a little later: so a piece with
+        sound but no words is heard once more, after a little silence."""
+        words = words_from_tokens(self.hear(piece))
+        if words or not piece.any():
+            return words
+        import numpy as np
+        quiet = np.zeros(int(AGAIN_SEC * RATE), dtype=piece.dtype)
+        return [w._replace(start=max(0.0, w.start - AGAIN_SEC), end=max(0.0, w.end - AGAIN_SEC))
+                for w in words_from_tokens(self.hear(np.concatenate([quiet, piece])))]
+
     def _segments(self, audio):
         n, at, step = len(audio), 0.0, PIECE_SEC - OVERLAP_SEC
         kept_to = 0.0  # words that start before this are in the piece before
         while n - at * RATE >= MIN_SEC * RATE:
             last = (at + PIECE_SEC) * RATE >= n
             upto = float("inf") if last else at + PIECE_SEC - OVERLAP_SEC / 2
-            words = words_from_tokens(self.hear(audio[int(at * RATE):int((at + PIECE_SEC) * RATE)]))
+            words = self._words(audio[int(at * RATE):int((at + PIECE_SEC) * RATE)])
             words = [w._replace(start=w.start + at, end=w.end + at) for w in words]
             yield Segment([w for w in words if kept_to <= w.start < upto])
             if last:

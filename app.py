@@ -20,6 +20,7 @@ def _selftest_parakeet(cfg):
     print(f"selftest: model Parakeet: {'PRESENT' if prelude.speech_ready(cfg) else 'MISSING'} before load")
     try:
         prelude.fetch_speech(cfg)
+        prelude.set_speech(cfg)
         model = prelude._get_model(cfg.get("models_folder", ""), log=lambda line: print(f"selftest: {line}"))
         list(model.transcribe(np.zeros(16000, dtype=np.float32))[0])
         on = {"cuda": "the NVIDIA card", "mlx": "MLX", "cpu": "the CPU"}[prelude._model_on["parakeet"]]

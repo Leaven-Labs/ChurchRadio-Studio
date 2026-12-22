@@ -1427,6 +1427,23 @@ class Parakeet(unittest.TestCase):
         segs = list(parakeet.Listener(hear).transcribe(np.zeros(16000, np.float32))[0])
         self.assertEqual([w for s in segs for w in s.words], [])
 
+    def test_a_piece_heard_as_empty_is_heard_again(self):
+        """Now and then the model gives nothing for 30 s of clear speech; a little silence before it helps."""
+        got = []
+
+        def hear(piece):
+            got.append(piece)
+            return [(" peace", 1.0, 1.4, 0.9), (" yes", 0.1, 0.5, 0.9)] if len(got) == 2 else []
+        audio = np.ones(int(5 * 16000), np.float32)
+        words = [w for s in parakeet.Listener(hear).transcribe(audio)[0] for w in s.words]
+        self.assertEqual([len(p) for p in got], [80000, 84800])
+        self.assertEqual(got[1][:4800].any(), False)
+        self.assertEqual([(w.word, round(w.start, 2), round(w.end, 2)) for w in words],
+                         [("peace", 0.7, 1.1), ("yes", 0.0, 0.2)])
+        got.clear()
+        list(parakeet.Listener(lambda p: got.append(p) or []).transcribe(np.zeros(80000, np.float32))[0])
+        self.assertEqual(len(got), 1)  # silence is not heard twice
+
     # ---- the model files ----
     def tiny(self, contents):
         """FILES with two tiny kinds; returns (folder, a snapshot_download that writes `contents`)."""
@@ -1439,7 +1456,7 @@ class Parakeet(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-        def snapshot(repo, revision, cache_dir, allow_patterns):  # like the real one: a file there is kept
+        def snapshot(repo, revision, cache_dir, allow_patterns, tqdm_class=None):  # like the real one: a file there is kept
             d = os.path.join(cache_dir, "models--org--para", "snapshots", "rev1")
             os.makedirs(d, exist_ok=True)
             for name in allow_patterns:
@@ -1463,9 +1480,23 @@ class Parakeet(unittest.TestCase):
         lines = []
         with mock.patch("huggingface_hub.snapshot_download", side_effect=snapshot) as get:
             d = parakeet.download(folder, "int8", log=lines.append)
-        get.assert_called_once_with("org/para", revision="rev1", cache_dir=folder, allow_patterns=list(good))
+        get.assert_called_once_with("org/para", revision="rev1", cache_dir=folder, allow_patterns=list(good),
+                                    tqdm_class=mock.ANY)
         self.assertEqual(d, parakeet.model_dir(folder, "int8"))
         self.assertIn("downloading", lines[0])
+
+    def test_download_in_a_program_without_a_console(self):
+        """The installed Windows program has no stdout and stderr: a progress bar would fail there."""
+        folder, snapshot, _good = self.tiny({"config.json": b"{}", "encoder.onnx": b"model"})
+
+        def with_a_bar(*args, tqdm_class, **kw):
+            for _ in tqdm_class(range(2)):
+                pass
+            return snapshot(*args, tqdm_class=tqdm_class, **kw)
+        with mock.patch("huggingface_hub.snapshot_download", side_effect=with_a_bar), \
+                mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            d = parakeet.download(folder, "int8")
+        self.assertTrue(d)
 
     def test_download_checks_the_files(self):
         folder, snapshot, _good = self.tiny({"config.json": b"{}", "encoder.onnx": b"wrong"})
@@ -1657,6 +1688,81 @@ class SpeechEngine(unittest.TestCase):
         with mock.patch.object(prelude, "_read_audio", return_value=np.zeros(20 * 16000, np.float32)):
             _found, end, _note = prelude.find_end("x.wav", 20.0)
         self.assertAlmostEqual(end, 13.5)
+
+    def files_on_disk(self, have, fails=()):
+        """parakeet.model_dir and download with only the kinds in `have` on disk; returns what is fetched."""
+        have, fetched = set(have), []
+        parakeet.model_dir.side_effect = lambda f, k: os.path.join(f, k) if k in have else None
+
+        def download(folder, kind, log=None):
+            fetched.append(kind)
+            if kind in fails:
+                raise parakeet.ParakeetError(f"no {kind}")
+            have.add(kind)
+            return os.path.join(folder, kind)
+        p = mock.patch.object(parakeet, "download", side_effect=download)
+        p.start()
+        self.addCleanup(p.stop)
+        return fetched
+
+    def test_the_processors_model_is_fetched_too(self):
+        """It is what a later build without internet needs if MLX or the card fails."""
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True), \
+                mock.patch.object(parakeet, "load_mlx", return_value="with mlx"):
+            fetched = self.files_on_disk([])
+            prelude.set_speech({"speech_engine": "parakeet"})
+            self.assertEqual(prelude._get_model(), "with mlx")
+            self.assertEqual(sorted(fetched), ["int8", "mlx"])
+            prelude._models.clear()
+            fetched, lines = self.files_on_disk(["mlx"], fails=["int8"]), []
+            self.assertEqual(prelude._get_model(log=lines.append), "with mlx")  # only told
+            self.assertTrue([x for x in lines if "no int8" in x], lines)
+
+    def test_a_download_does_not_hold_up_whisper(self):
+        import threading
+        go, started = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        parakeet.model_dir.side_effect = lambda f, k: None
+        with mock.patch.object(parakeet, "download", side_effect=lambda *a, **k: (started.set(), go.wait(10))):
+            t = threading.Thread(target=prelude.fetch_speech, args=({"speech_engine": "parakeet"},), daemon=True)
+            t.start()
+            self.assertTrue(started.wait(5))
+            self.assertEqual(prelude.speech_engine(), "whisper")  # a download changes nothing for a build
+            got = []
+            b = threading.Thread(target=lambda: got.append(prelude._get_model("", "base.en")), daemon=True)
+            b.start()
+            b.join(3)
+            self.assertEqual(got, [self.whisper])
+
+            # A build with Parakeet needs those files: it waits, but Cancel ends the wait.
+            prelude.set_speech({"speech_engine": "parakeet"})
+            stopper = audio.Stopper()
+
+            def build():
+                try:
+                    with audio.stoppable(stopper):
+                        prelude._get_model()
+                except audio.Stopped:
+                    got.append("stopped")
+            b = threading.Thread(target=build, daemon=True)
+            b.start()
+            time.sleep(0.2)
+            stopper.stop()
+            b.join(3)
+            self.assertEqual(got[-1], "stopped")
+            go.set()
+            t.join(5)
+
+    def test_no_model_for_a_card_that_cannot_be_used_now(self):
+        import gpu
+        fetched = self.files_on_disk(["int8"])
+        with mock.patch.object(prelude, "_device", return_value="cuda"), \
+                mock.patch.object(gpu, "must_start_again", return_value=True), mock.patch.dict(gpu._failed, clear=True):
+            prelude.set_speech({"speech_engine": "parakeet"})
+            lines = []
+            self.assertIs(prelude._get_model(log=lines.append), self.listener)
+        self.assertEqual(fetched, [])
+        self.assertIn("start the app again", " ".join(lines).lower())
 
     def test_the_files_that_are_missing_are_fetched(self):
         cfg = {"speech_engine": "parakeet"}
@@ -2566,6 +2672,22 @@ class Windows(unittest.TestCase):
         self.assertNotIn("gpu_offer", saved)
         self.assertIs(get.call_args.kwargs["pack"], gpu.PARAKEET_PACK)
         fetch.assert_called_once()  # and the model for the card
+
+    def test_a_model_that_did_not_come_is_told(self):
+        import gpu
+        window = mainwindow.MainWindow()
+        self.addCleanup(window.close)
+        window.gpu_banner.offer(gpu.PARAKEET_PACK)
+        with mock.patch.object(gpu, "download"), \
+                mock.patch.object(prelude, "fetch_speech", side_effect=parakeet.ParakeetError("no space")):
+            window.get_gpu_pack()
+            for _ in range(100):
+                time.sleep(0.02)
+                window.poll()
+                if not window.gpu_getting:
+                    break
+        self.assertIn("could not be downloaded", window.gpu_banner.head.text())
+        self.assertIn("no space", window.gpu_banner.sub.text())
 
     def test_after_the_pack_the_app_may_have_to_start_again(self):
         import gpu

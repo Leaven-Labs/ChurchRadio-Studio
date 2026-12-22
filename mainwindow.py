@@ -1364,13 +1364,14 @@ class MainWindow(QWidget):
             try:
                 gpu.download(lambda got, total: self.q.put(("gpu-progress", (got, total))), lambda: state["stop"],
                              pack=pack)
+                failed = ""
                 if pack is gpu.PARAKEET_PACK:
                     self.q.put(("gpu-model", ""))
                     try:
                         prelude.fetch_speech(builder.load_config())
-                    except Exception:  # noqa: BLE001  the next search downloads it, or says why it cannot
-                        pass
-                self.q.put(("gpu-done", ""))
+                    except Exception as e:  # noqa: BLE001  told to the person; the next search tries again
+                        failed = str(e)
+                self.q.put(("gpu-done", failed))
             except updates.Cancelled:
                 self.q.put(("gpu-failed", ""))
             except Exception as e:  # noqa: BLE001  told to the person
@@ -1400,6 +1401,10 @@ class MainWindow(QWidget):
                 banner.downloading(*msg)
         elif kind == "gpu-done":
             self.gpu_getting = None
+            if msg:
+                banner.say("Parakeet's model for the card could not be downloaded",
+                           f"NVIDIA's libraries are in place. The app tries the model again at the next search. {msg}")
+                return
             if gpu.must_start_again(banner.pack):
                 banner.say("Start the app again to use the NVIDIA card",
                            "The speech recognition was used before the download. Until then it runs on the processor.")

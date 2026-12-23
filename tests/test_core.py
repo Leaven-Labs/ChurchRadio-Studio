@@ -1121,6 +1121,10 @@ class ParakeetPack(unittest.TestCase):
     CFG = {"speech_engine": "parakeet"}
 
     def setUp(self):
+        for p in (mock.patch.object(parakeet, "mlx_supported", return_value=False),  # also when run on a Mac
+                  mock.patch.object(parakeet, "_mlx_failed", [])):
+            p.start()
+            self.addCleanup(p.stop)
         import gpu
         self.gpu = gpu
         tmp = tempfile.TemporaryDirectory()
@@ -1639,6 +1643,8 @@ class SpeechEngine(unittest.TestCase):
                   mock.patch.object(prelude, "_model_path", return_value=self.tmp),
                   mock.patch.object(parakeet, "model_dir", side_effect=lambda f, k: os.path.join(f, k)),
                   mock.patch.object(parakeet, "load_cpu", self.load_cpu),
+                  mock.patch.object(parakeet, "mlx_supported", return_value=False),  # also when run on a Mac
+                  mock.patch.object(parakeet, "_mlx_failed", []),
                   mock.patch.dict(prelude._models, clear=True), mock.patch.dict(prelude._model_on, clear=True),
                   mock.patch.object(prelude, "_logged_models", set())):
             p.start()
@@ -1810,10 +1816,7 @@ class SpeechEngine(unittest.TestCase):
     def test_mlx_failing_means_the_processor(self):
         def fails(path, log=None):
             parakeet._mlx_failed.append("x")
-        self.addCleanup(parakeet._mlx_failed.clear)
-        with mock.patch.object(parakeet.platform, "system", return_value="Darwin"), \
-                mock.patch.object(parakeet.platform, "machine", return_value="arm64"), \
-                mock.patch.object(parakeet.platform, "mac_ver", return_value=("15.1", ("", "", ""), "arm64")), \
+        with mock.patch.object(parakeet, "mlx_supported", return_value=True), \
                 mock.patch.object(parakeet, "load_mlx", side_effect=fails) as load:
             for _ in range(2):
                 prelude.set_speech({"speech_engine": "parakeet"})

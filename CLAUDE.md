@@ -148,6 +148,12 @@ item. Remove it from this file once it is built.
   `.github/RELEASE_NOTES.md` and the workflow's default tag are set for it. To release: first the checks
   at the end of `design/2026-12-22-parakeet-plan.md`, then merge and run the Release workflow (or push
   `v1.8.0`). The design is `design/2026-12-22-parakeet-design.md`.
+  - **1.8.0 is released without the Mac version** (the maintainer, December 2026): GitHub had no Mac free.
+    Run the Release workflow with "mac" turned off, not by pushing a tag. **In the next release**, put the
+    Mac back: the Mac lines in `.github/RELEASE_NOTES.md` (Parakeet on MLX is new on the Mac then), the Mac
+    link and the text beside it in `docs/index.html` (`releases/latest/download/`), and the README's
+    download table. The Mac build passed on GitHub's macOS 15 and 26; `tools/test_on_mac.sh` tests it on
+    your own Mac.
   - `speech_engine` "whisper" (the default; nothing changes for it) or "parakeet"; `speech_device`
     "auto", "cpu" or "nvidia". `parakeet.py` gives a `Listener` with faster-whisper's `transcribe`, so
     the cut rules in `prelude.py` are shared. Processor: onnx-asr, int8. Card: the pack `nvidia-parakeet`

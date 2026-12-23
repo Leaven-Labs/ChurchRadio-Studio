@@ -7,6 +7,10 @@ on:
         description: "Release tag (e.g. v1.0.0)"
         required: true
         default: "v1.8.0"
+      mac:
+        description: "With the Mac version. Turn off only when GitHub has no Mac free, and say so in RELEASE_NOTES.md"
+        type: boolean
+        default: true
   push:
     tags:
       - "v*"
@@ -463,6 +467,7 @@ jobs:
   # ------------------------------------------------------------------
   macos:
     name: macOS .dmg
+    if: github.event_name != 'workflow_dispatch' || inputs.mac
     runs-on: macos-26
     timeout-minutes: 60   # the ffmpeg build takes about 4 minutes when not cached
 
@@ -637,12 +642,18 @@ jobs:
 
   # ------------------------------------------------------------------
   # Release: ONLY for dispatch / tag pushes, never for a PR, and only when all three builds and
-  # their smoke tests passed. The release text is .github/RELEASE_NOTES.md: update its
+  # their smoke tests passed (a dispatch with "mac" turned off: the Windows and Linux ones). The release text is .github/RELEASE_NOTES.md: update its
   # "What's new" before each release.
   # ------------------------------------------------------------------
   release:
     name: Create tag + GitHub release
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    # always(): without it, a Mac job that was left out would leave this one out too.
+    if: >-
+      always()
+      && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+      && needs.windows.result == 'success' && needs.linux.result == 'success'
+      && (needs.macos.result == 'success'
+          || (github.event_name == 'workflow_dispatch' && !inputs.mac && needs.macos.result == 'skipped'))
     needs: [windows, linux, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -654,7 +665,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Get the three builds
+      - name: Get the builds
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           path: dist
@@ -662,9 +673,14 @@ jobs:
           merge-multiple: true
 
       - name: SHA-256 checksums
+        env:
+          MAC: ${{ needs.macos.result }}
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum ChurchRadio-Studio-Setup.exe ChurchRadio-Studio-macOS.dmg ChurchRadio-Studio-Linux-x86_64.tar.gz > SHA256SUMS.txt
+          files=(ChurchRadio-Studio-Setup.exe ChurchRadio-Studio-Linux-x86_64.tar.gz)
+          if [ "$MAC" = success ]; then files+=(ChurchRadio-Studio-macOS.dmg); fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create tag + GitHub release with the downloads
@@ -690,8 +706,8 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "ChurchRadio Studio $tag" --notes-file .github/RELEASE_NOTES.md --target "$GITHUB_SHA"
           fi
-          for a in dist/ChurchRadio-Studio-Setup.exe dist/ChurchRadio-Studio-macOS.dmg \
-                   dist/ChurchRadio-Studio-Linux-x86_64.tar.gz dist/SHA256SUMS.txt; do
-            gh release upload "$tag" "$a" --clobber
+          # The checksums last: they name every file of this release.
+          for a in $(awk '{print $2}' dist/SHA256SUMS.txt) SHA256SUMS.txt; do
+            gh release upload "$tag" "dist/$a" --clobber
           done
           gh release view "$tag" --json url,name,assets

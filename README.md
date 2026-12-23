@@ -64,7 +64,7 @@ ffmpeg is included. The first start needs **internet once** to download the spee
 | Your computer | Download |
 |---|---|
 | Windows 10 or 11 (64-bit) | `ChurchRadio-Studio-Setup.exe` |
-| Mac with Apple silicon (M1 or newer), macOS 14 (Sonoma) or newer | `ChurchRadio-Studio-macOS.dmg` |
+| Mac with Apple silicon (M1 or newer), macOS 14 (Sonoma) or newer | [`ChurchRadio-Studio-macOS.dmg` of 1.7.0](https://github.com/Leaven-Labs/ChurchRadio-Studio/releases/download/v1.7.0/ChurchRadio-Studio-macOS.dmg): 1.8.0 (with Parakeet) has no Mac version |
 | Linux, 64-bit (Ubuntu 22.04 or newer, or another distribution of the same age) | `ChurchRadio-Studio-Linux-x86_64.tar.gz` |
 
 **Windows.** Run the installer; choose **Install for me only** if you are not an administrator. It
